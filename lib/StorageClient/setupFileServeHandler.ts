@@ -1,7 +1,8 @@
 import type e from "express";
 import * as fs from "fs";
+import { pipeline } from "node:stream/promises";
 import { join } from "path";
-import { pickKeys } from "prostgles-types";
+import { pickKeys, type ALLOWED_CONTENT_TYPE } from "prostgles-types";
 import { HTTP_FAIL_CODES, removeExpressRoute } from "../Auth/AuthHandler";
 import type { DB } from "../initProstgles";
 import type { Prostgles } from "../Prostgles";
@@ -83,14 +84,16 @@ export const setupFileServeHandler = (
         return;
       }
 
-      if (storageClient.type === "cloud") {
+      const storageKey = getFileStorageKey(file);
+      const serveInline = INLINE_CONTENT_TYPES.has(file.content_type);
+      if (storageClient.type === "cloud" && serveInline) {
         let url = version === undefined ? file.signed_url : undefined;
         const expires = version === undefined ? +(file.signed_url_expires || 0) : 0;
 
         const HOUR = 3600 * 1000;
         const EXPIRES = Date.now() + HOUR;
         if (!url || expires < EXPIRES) {
-          url = await storageClient.getSignedUrlForDownload(getFileStorageKey(file), 60 * 60);
+          url = await storageClient.getSignedUrlForDownload(storageKey, 60 * 60);
 
           // Match the storage key to avoid caching a stale URL after replacement; NULL matches legacy files.
           if (version === undefined) {
@@ -112,15 +115,33 @@ export const setupFileServeHandler = (
         }
 
         res.redirect(url);
-      } else {
-        const localFilePath = join(storageClient.localFolderPath, getFileStorageKey(file));
+        return;
+      }
+
+      const headers = {
+        "X-Content-Type-Options": "nosniff",
+        ...(!serveInline && { "Content-Disposition": "attachment" }),
+      };
+      if (storageClient.type === "local") {
+        const localFilePath = join(storageClient.localFolderPath, storageKey);
         if (!fs.existsSync(localFilePath)) {
           throw new Error("File not found");
         }
         res.contentType(file.content_type);
-        res.sendFile(localFilePath, { dotfiles: "allow" });
+        res.sendFile(localFilePath, { dotfiles: "allow", headers });
+      } else {
+        /* Serve the attachment here so its headers also apply with existing cloud adapters. */
+        const stream = await storageClient.downloadAsStream(storageKey);
+        res.set(headers).contentType(file.content_type);
+        if (req.method === "HEAD") {
+          stream.destroy();
+          res.end();
+          return;
+        }
+        await pipeline(stream, res);
       }
     } catch (e) {
+      if (res.destroyed || res.headersSent) return;
       console.log(e);
       res.status(HTTP_FAIL_CODES.BAD_REQUEST).send("Invalid/disallowed file");
     }
@@ -132,3 +153,28 @@ export const setupFileServeHandler = (
 
   return { destroy };
 };
+
+const INLINE_CONTENT_TYPES = new Set<string>([
+  "application/json",
+  "application/pdf",
+  "text/plain",
+  "image/avif",
+  "image/bmp",
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/tiff",
+  "image/webp",
+  "audio/aac",
+  "audio/flac",
+  "audio/mp4",
+  "audio/mpeg",
+  "audio/ogg",
+  "audio/wav",
+  "audio/webm",
+  "video/mp4",
+  "video/mpeg",
+  "video/ogg",
+  "video/quicktime",
+  "video/webm",
+] satisfies ALLOWED_CONTENT_TYPE[]);

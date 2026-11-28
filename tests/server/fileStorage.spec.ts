@@ -329,6 +329,44 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           await files.delete({ id: { $in: [ownFile.id, otherFile.id] } });
         }
       });
+      await t.test("HTML, XHTML and SVG downloads use each revision's MIME type", async () => {
+        const png = Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+          "base64",
+        );
+        const file = await files.insert(
+          { data: png, original_name: "preview.png" },
+          { returning: "*" },
+        );
+        const url = `http://127.0.0.1:3001${file.url}`;
+        try {
+          for (const [extension, markup] of [
+            ["html", "<p>Report</p>"],
+            ["xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"/>'],
+            ["svg", '<svg xmlns="http://www.w3.org/2000/svg"/>'],
+          ] as const) {
+            await files.update(
+              { id: file.id },
+              { data: Buffer.from(markup), original_name: `report.${extension}` },
+            );
+            const response = await fetchStoredFile(url);
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get("content-disposition"), "attachment");
+            assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+            assert.equal(await response.text(), markup);
+          }
+          const preview = await fetchStoredFile(`${url}?version=1`);
+          assert.equal(preview.headers.get("content-disposition"), null);
+          assert.equal(preview.headers.get("content-type"), "image/png");
+          assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+          const html = await fetchStoredFile(`${url}?version=2`);
+          assert.equal(html.headers.get("content-disposition"), "attachment");
+          assert.equal(await html.text(), "<p>Report</p>");
+        } finally {
+          await files.delete({ id: file.id });
+        }
+      });
+
       await t.test("ODT uploads preserve their MIME type and stored bytes", async () => {
         const data = fs.readFileSync(join(__dirname, "../../../fixtures/sample.odt"));
         const originalAvatarConfig = config.referencedTables!.users_public_info;
@@ -348,11 +386,10 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           assert.equal(file.extension, "odt");
           assert.equal(file.local_file_path, join(folder, file.storage_key));
           assert.deepEqual(fs.readFileSync(join(folder, file.storage_key)), data);
-          const response = await fetch(`http://127.0.0.1:3001${file.url}`, {
-            headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}` },
-          });
+          const response = await fetchStoredFile(`http://127.0.0.1:3001${file.url}`);
           assert.equal(response.status, 200);
           assert.equal(response.headers.get("content-type"), file.content_type);
+          assert.equal(response.headers.get("content-disposition"), "attachment");
           assert.deepEqual(Buffer.from(await response.arrayBuffer()), data);
           await assert.rejects(() =>
             dbo.users_public_info!.insert({
@@ -861,23 +898,27 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
         await once(server, "listening");
         const address = server.address();
         assert.ok(address && typeof address === "object");
-        let row = await files.insert(fileData("cloud-original"), { returning: "*" });
+        const html = { data: Buffer.from("<p>Cloud report</p>"), original_name: "report.html" };
+        let row = await files.insert(html, { returning: "*" });
         assert.equal(row.local_file_path, null);
-        const download = () =>
-          fetch(`http://127.0.0.1:${address.port}/storage-cloud/${row.id}`, {
-            headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}` },
-            redirect: "manual",
-          });
-        const downloadVersion = (version: number) =>
-          fetch(`http://127.0.0.1:${address.port}/storage-cloud/${row.id}?version=${version}`, {
-            headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}` },
-            redirect: "manual",
-          });
+        const url = `http://127.0.0.1:${address.port}/storage-cloud/${row.id}`;
         try {
           const firstKey = row.storage_key;
-          const response = await download();
-          assert.equal(response.status, 302);
-          assert.equal(response.headers.get("location"), `https://storage.invalid/${firstKey}`);
+          /* Older rows can already have a signed URL that serves the file inline. */
+          await db.none("UPDATE files SET signed_url = $1, signed_url_expires = $2 WHERE id = $3", [
+            `https://storage.invalid/${firstKey}`,
+            Date.now() + 86_400_000,
+            row.id,
+          ]);
+          const head = await fetchStoredFile(url, "HEAD");
+          assert.equal(head.status, 200);
+          assert.equal(head.headers.get("content-disposition"), "attachment");
+          assert.equal(head.headers.get("x-content-type-options"), "nosniff");
+          assert.equal(await head.text(), "");
+          const response = await fetchStoredFile(url);
+          assert.equal(response.status, 200);
+          assert.equal(response.headers.get("content-disposition"), "attachment");
+          assert.equal(await response.text(), html.data.toString());
           await assert.rejects(() =>
             files.dboBuilder.getTX(async (tx) => {
               await tx.files!.update({ id: row.id }, fileData("cloud-rollback"));
@@ -896,12 +937,16 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           assert.deepEqual(new Set(objects.keys()), new Set([firstKey, row.storage_key]));
           assert.equal(objects.get(row.storage_key)!.toString(), "cloud-updated");
           assert.equal(
-            (await download()).headers.get("location"),
+            (await fetchStoredFile(url)).headers.get("location"),
             `https://storage.invalid/${row.storage_key}`,
           );
+          const revision = await fetchStoredFile(`${url}?version=1`);
+          assert.equal(revision.status, 200);
+          assert.equal(revision.headers.get("content-disposition"), "attachment");
+          assert.equal(await revision.text(), html.data.toString());
           assert.equal(
-            (await downloadVersion(1)).headers.get("location"),
-            `https://storage.invalid/${firstKey}`,
+            (await fetchStoredFile(`${url}?version=2`)).headers.get("location"),
+            `https://storage.invalid/${row.storage_key}`,
           );
           await files.delete({ id: row.id });
           assert.equal(objects.size, 0);
@@ -924,3 +969,10 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
     }
   });
 };
+
+const fetchStoredFile = (url: string, method: "GET" | "HEAD" = "GET") =>
+  fetch(url, {
+    method,
+    headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}` },
+    redirect: "manual",
+  });
