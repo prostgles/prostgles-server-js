@@ -2,7 +2,7 @@ import pgPromise from "pg-promise";
 import type { ProstglesInitOptions } from "./ProstglesTypes";
 import type { DB, PGP } from "./initProstgles";
 import type pg from "pg-promise/typescript/pg-subset";
-import type { QueryArrayConfig, QueryConfig, Submittable } from "pg";
+import { TypeOverrides, type QueryArrayConfig, type QueryConfig, type Submittable } from "pg";
 import { isObject } from "prostgles-types";
 
 export type PgQueryInput =
@@ -106,7 +106,9 @@ export const getDbConnection = function ({
   pgp.pg.types.setTypeParser(pgp.pg.types.builtins.TIMESTAMPTZ, (v) => v); // timestamp with time zone
   pgp.pg.types.setTypeParser(pgp.pg.types.builtins.DATE, (v) => v); // date
 
-  const db = pgp(dbConnection);
+  const connection =
+    typeof dbConnection === "string" ? { connectionString: dbConnection } : dbConnection;
+  const db = pgp({ ...connection, types: connection.types ?? getArrayTypeParsers(pgp) });
   Object.assign(db.$pool, {
     query: () => {
       throw new Error("db.$pool.query() is not supported. Use db.query() instead.");
@@ -117,4 +119,16 @@ export const getDbConnection = function ({
     db,
     pgp,
   };
+};
+
+/* Preserve PostgreSQL's date/time and decimal strings. pg exposes only scalar OIDs by name. */
+const getArrayTypeParsers = (pgp: PGP) => {
+  const textArrayOid: number = 1009;
+  const arrayOids = { date: 1182, timestamp: 1115, timestamptz: 1185, numeric: 1231 };
+  const parseTextArray: (value: string) => unknown = pgp.pg.types.getTypeParser(textArrayOid);
+  const types = new TypeOverrides();
+  for (const oid of Object.values(arrayOids)) {
+    types.setTypeParser(oid, parseTextArray);
+  }
+  return types;
 };

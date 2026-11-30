@@ -150,7 +150,7 @@ export const parseFilterItem = (
     /* Is json path spec */
     if (remainingStr.startsWith("->")) {
       /** Has shorthand operand 'col->>key.<>'  */
-      const matchingOperand = CompareFilterKeys.find((operand) =>
+      const matchingOperand = [...CompareFilterKeys, ...CompareInFilterKeys].find((operand) =>
         remainingStr.endsWith(`.${operand}`),
       );
       if (matchingOperand) {
@@ -195,6 +195,9 @@ export const parseFilterItem = (
 
         leftQ +=
           currSep.sep + asValue(remainingStr.slice(currSep.idx + currSep.sep.length, nextIdx));
+        if (currSep.sep === "->>" && !nextSep) {
+          selItem = { ...selItem, column_udt_type: "text" };
+        }
         currSep = nextSep;
       }
 

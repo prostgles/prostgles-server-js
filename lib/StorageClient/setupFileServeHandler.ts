@@ -90,10 +90,9 @@ export const setupFileServeHandler = (
         let url = version === undefined ? file.signed_url : undefined;
         const expires = version === undefined ? +(file.signed_url_expires || 0) : 0;
 
-        const HOUR = 3600 * 1000;
-        const EXPIRES = Date.now() + HOUR;
+        const EXPIRES = Date.now() + SIGNED_URL_SECONDS * 1000;
         if (!url || expires < EXPIRES) {
-          url = await storageClient.getSignedUrlForDownload(storageKey, 60 * 60);
+          url = await storageClient.getSignedUrlForDownload(storageKey, SIGNED_URL_SECONDS);
 
           // Match the storage key to avoid caching a stale URL after replacement; NULL matches legacy files.
           if (version === undefined) {
@@ -153,6 +152,8 @@ export const setupFileServeHandler = (
 
   return { destroy };
 };
+
+const SIGNED_URL_SECONDS = 60 * 60;
 
 const INLINE_CONTENT_TYPES = new Set<string>([
   "application/json",

@@ -22,9 +22,19 @@ export function getSelectQuery(
   selectParamsGroupBy: boolean,
   forUpdate = false,
 ): string {
-  const rootSelect = q.select
-    .filter((s) => s.selected)
-    .map((s) => [s.getQuery(ROOT_TABLE_ALIAS), " AS ", asName(s.alias)].join(""));
+  const selected = q.select.filter((item) => item.selected);
+  const groupRows = selectParamsGroupBy || selected.some((item) => item.type === "aggregation");
+  const groupBy: number[] = [];
+  const rootSelect = selected.map((item, index) => {
+    let query = item.getQuery(ROOT_TABLE_ALIAS);
+    if (groupRows && item.type !== "aggregation") {
+      groupBy.push(index + 1);
+      if (item.column_udt_type === "json") {
+        query = `(${query})::jsonb`;
+      }
+    }
+    return `${query} AS ${asName(item.alias)}`;
+  });
 
   const parsedJoins =
     q.joins?.flatMap((q2) => {
@@ -92,7 +102,7 @@ export function getSelectQuery(
     ...(q.where ? [`  ${q.where}`] : []),
     `) ${ROOT_TABLE_ALIAS}`,
     ...parsedJoins.flatMap((j) => j.joinLines),
-    ...getRootGroupBy(q, selectParamsGroupBy),
+    ...(groupBy.length ? [`GROUP BY ${groupBy.join(", ")}`] : []),
     ...prepareOrderByQuery(q.orderByItems),
     ...(q.having ? [`HAVING ${q.having} `] : []),
     ...(depth || q.limit === null ? [] : [`LIMIT ${q.limit || 0}`]),
@@ -132,23 +142,3 @@ const indentLinesToString = (
 ) => indentLines(strArr, { numberOfSpaces, indentStr }).join(separator);
 export const getTableAliasAsName = (q: NewQuery) =>
   !q.tableAlias ? q.table.escaped : asName(`${q.tableAlias.raw || ""}_${q.table.raw}`);
-
-export const getRootGroupBy = (q: NewQuery, selectParamsGroupBy?: boolean) => {
-  const aggs = q.select.filter((s) => s.selected && s.type === "aggregation");
-  const nonAggs = q.select.filter((s) => s.selected && s.type !== "aggregation");
-
-  if ((selectParamsGroupBy || aggs.length) && nonAggs.length) {
-    /** Add ORDER BY items not included in root select */
-    const orderByItems: string[] = [];
-
-    return [
-      `GROUP BY ${q.select
-        .map((s, i) => (s.selected && s.type !== "aggregation" ? `${i + 1}` : undefined))
-        .concat(orderByItems)
-        .filter(isDefined)
-        .join(", ")} `,
-    ];
-  }
-
-  return [];
-};

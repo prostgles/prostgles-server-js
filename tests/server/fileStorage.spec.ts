@@ -867,6 +867,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
       );
       await t.test("cloud downloads and cleanup use the committed storage key", async () => {
         const objects = new Map<string, Buffer>();
+        const getObjectUrl = (key: string) => `https://storage.invalid/${key}`;
         const cloud: CloudStorageClient = {
           type: "cloud",
           upload: ({ file, fileName }) => {
@@ -874,7 +875,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
             objects.set(fileName, file);
             return {
               type: "cloud",
-              url: `https://storage.invalid/${fileName}`,
+              url: getObjectUrl(fileName),
               contentHash: "cloud-etag",
               contentLength: file.length,
             };
@@ -883,7 +884,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
             objects.delete(key);
           },
           downloadAsStream: (key) => Readable.from([objects.get(key)!]),
-          getSignedUrlForDownload: (key) => `https://storage.invalid/${key}`,
+          getSignedUrlForDownload: getObjectUrl,
         };
         config.storageClient = cloud;
         const app = express();
@@ -906,7 +907,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           const firstKey = row.storage_key;
           /* Older rows can already have a signed URL that serves the file inline. */
           await db.none("UPDATE files SET signed_url = $1, signed_url_expires = $2 WHERE id = $3", [
-            `https://storage.invalid/${firstKey}`,
+            getObjectUrl(firstKey),
             Date.now() + 86_400_000,
             row.id,
           ]);
@@ -915,8 +916,9 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           assert.equal(head.headers.get("content-disposition"), "attachment");
           assert.equal(head.headers.get("x-content-type-options"), "nosniff");
           assert.equal(await head.text(), "");
-          const response = await fetchStoredFile(url);
+          const response = await fetchStoredFile(url, "GET", { Range: "bytes=3-7" });
           assert.equal(response.status, 200);
+          assert.equal(response.headers.get("content-range"), null);
           assert.equal(response.headers.get("content-disposition"), "attachment");
           assert.equal(await response.text(), html.data.toString());
           await assert.rejects(() =>
@@ -938,7 +940,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           assert.equal(objects.get(row.storage_key)!.toString(), "cloud-updated");
           assert.equal(
             (await fetchStoredFile(url)).headers.get("location"),
-            `https://storage.invalid/${row.storage_key}`,
+            getObjectUrl(row.storage_key),
           );
           const revision = await fetchStoredFile(`${url}?version=1`);
           assert.equal(revision.status, 200);
@@ -946,7 +948,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
           assert.equal(await revision.text(), html.data.toString());
           assert.equal(
             (await fetchStoredFile(`${url}?version=2`)).headers.get("location"),
-            `https://storage.invalid/${row.storage_key}`,
+            getObjectUrl(row.storage_key),
           );
           await files.delete({ id: row.id });
           assert.equal(objects.size, 0);
@@ -970,9 +972,13 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
   });
 };
 
-const fetchStoredFile = (url: string, method: "GET" | "HEAD" = "GET") =>
+const fetchStoredFile = (
+  url: string,
+  method: "GET" | "HEAD" = "GET",
+  headers: Record<string, string> = {},
+) =>
   fetch(url, {
     method,
-    headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}` },
+    headers: { Authorization: `Bearer ${Buffer.from("main").toString("base64")}`, ...headers },
     redirect: "manual",
   });

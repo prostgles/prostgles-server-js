@@ -15,6 +15,7 @@ import { testAuthContract } from "./server/authContract.spec";
 import { testSyncSchema } from "./server/syncSchema.spec";
 import { testJoins } from "./server/joins.spec";
 import { testSelectRules } from "./server/selectRules.spec";
+import { testColumnSearch } from "./server/columnSearch.spec";
 import { testSelectBenchmark } from "./server/selectBenchmark.spec";
 import { testFileStorage } from "./server/fileStorage.spec";
 import { testSchemaTypes } from "./server/schemaTypes.spec";
@@ -37,6 +38,7 @@ export const serverOnlyQueries = async (
   withUserRLS: typeof WithUserRLS,
 ) => {
   await describe("Server Only Queries", async () => {
+    await testColumnSearch(pgDb);
     await testQueryCancellation(db, pgDb);
     await testTableConfigValidation(pgDb);
     await testExecutionContext(pgDb);

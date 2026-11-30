@@ -356,6 +356,7 @@ export const testSchemaTypes = async (db: DBHandlerServerInternal, pgDb: DB) => 
         numeric: "1.25",
         decimal: "1.25",
         dec: "1.25",
+        decimals: ["1.25", null],
         smallserial: 1,
         serial2: 1,
         serial: 1,

@@ -1,4 +1,5 @@
 import {
+  CompareInFilterKeys,
   GeomFilterKeys,
   GeomFilter_Funcs,
   TextFilterKeys,
@@ -7,6 +8,7 @@ import {
   isDefined,
   isObject,
 } from "prostgles-types";
+import { getInFilterCondition } from "./getInFilterCondition";
 import { parseFilterRightValue } from "./parseFilterRightValue";
 import { FILTER_OPERAND_TO_SQL_OPERAND, FILTER_OPERANDS } from "./Filtering";
 import type { SelectItemValidated } from "../DboBuilder/QueryBuilder/QueryBuilder";
@@ -35,6 +37,15 @@ export const getFilterItemCondition = ({
   if (isObject(rightF)) {
     const filterKeys = Object.keys(rightF);
     let filterOperand = filterKeys[0] as (typeof FILTER_OPERANDS)[number];
+
+    if (filterKeys.length === 1 && includes(CompareInFilterKeys, filterOperand)) {
+      return getInFilterCondition(
+        leftQ,
+        selItem.column_udt_type,
+        filterOperand,
+        rightF[filterOperand],
+      );
+    }
 
     /** JSON cannot be compared so we'll cast it to TEXT */
     if (selItem.column_udt_type === "json" || includes(TextFilterKeys, filterOperand)) {
@@ -114,28 +125,6 @@ export const getFilterItemCondition = ({
       return leftQ + " >=  " + parseRightVal(filterValue);
     } else if (["<=", "$lte"].includes(filterOperand)) {
       return leftQ + " <= " + parseRightVal(filterValue);
-    } else if (["$in", "$nin"].includes(filterOperand)) {
-      const isIn = filterOperand === "$in";
-      if (filterValue !== null && !Array.isArray(filterValue)) {
-        throw new Error("In filter expects an array");
-      }
-      if (!filterValue?.length) {
-        return isIn ? " FALSE " : " TRUE ";
-      }
-
-      const nonNullFilterValues = filterValue.filter((v) => v !== null);
-      const conditions: string[] = [];
-      if (nonNullFilterValues.length) {
-        conditions.push(
-          leftQ + (isIn ? " IN " : " NOT IN ") + parseRightVal(nonNullFilterValues, "csv"),
-        );
-      }
-      if (filterValue.includes(null)) {
-        const comparator = isIn ? " IS NULL " : " IS NOT NULL ";
-        conditions.push(` ${leftQ} ${comparator} `);
-      }
-      const joinedConditions = conditions.join(isIn ? " OR " : " AND ");
-      return conditions.length > 1 ? `(${joinedConditions})` : joinedConditions;
     } else if (["$between"].includes(filterOperand)) {
       if (!Array.isArray(filterValue) || filterValue.length !== 2) {
         throw new Error("Between filter expects an array of two values");

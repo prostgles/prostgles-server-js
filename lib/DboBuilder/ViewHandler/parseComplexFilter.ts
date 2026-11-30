@@ -1,5 +1,5 @@
 import type { AnyObject } from "prostgles-types";
-import { isObject, includes, TextFilterKeys } from "prostgles-types";
+import { CompareInFilterKeys, isObject, includes, TextFilterKeys } from "prostgles-types";
 import { FILTER_OPERANDS, FILTER_OPERAND_TO_SQL_OPERAND } from "../../Filtering/Filtering";
 import { FUNCTIONS } from "../QueryBuilder/Functions/Functions";
 import { parseFunctionObject } from "../QueryBuilder/QueryBuilder";
@@ -8,6 +8,7 @@ import { asValue } from "../../PubSubManager/PubSubManagerUtils";
 import { parseFunction } from "../QueryBuilder/Functions/parseFunction";
 import { asNameAlias } from "../../utils/asNameAlias";
 import { parseFilterRightValue } from "../../Filtering/parseFilterRightValue";
+import { getInFilterCondition } from "../../Filtering/getInFilterCondition";
 
 const allowedComparators = FILTER_OPERANDS; //[">", "<", "=", "<=", ">=", "<>", "!="]
 type Args = {
@@ -40,7 +41,7 @@ export const parseComplexFilter = ({
    * { $funcName: [arg1, arg2] }
    * { $column: "column_name" }
    */
-  const getFuncQuery = (funcData: AnyObject): string => {
+  const getFuncQuery = (funcData: AnyObject) => {
     if (isObject(funcData) && "$column" in funcData) {
       const column = funcData["$column"];
       if (typeof column !== "string") {
@@ -49,8 +50,15 @@ export const parseComplexFilter = ({
       if (!allowed_colnames.includes(column)) {
         throw `Disallowed or Invalid column ${column}. Allowed columns: ${allowed_colnames}`;
       }
+      const schemaColumn = columns.find(({ name }) => name === column);
+      if (!schemaColumn) {
+        throw new Error(`Missing schema metadata for filter column "${column}"`);
+      }
       columnsUsed.push(column);
-      return asNameAlias(column, tableAliasRaw);
+      return {
+        query: asNameAlias(column, tableAliasRaw),
+        columnType: schemaColumn.udt_name,
+      };
     }
     const { funcName, args } = parseFunctionObject(funcData);
     const funcDef = parseFunction({
@@ -62,12 +70,13 @@ export const parseComplexFilter = ({
     });
     const fields = funcDef.getFields(args);
     columnsUsed.push(...(fields === "*" ? allowed_colnames : fields));
-    return funcDef.getQuery({
+    const query = funcDef.getQuery({
       args,
       tableAliasRaw,
       allColumns: columns,
       allowedFields: allowed_colnames,
     });
+    return { query, columnType: funcDef.returnType };
   };
 
   const complexFilter = filter[complexFilterKey];
@@ -76,7 +85,7 @@ export const parseComplexFilter = ({
   }
   const [leftFilter, comparator, rightFilterOrValue] = complexFilter;
 
-  const leftVal = getFuncQuery(leftFilter);
+  const { query: leftVal, columnType } = getFuncQuery(leftFilter);
   let result = leftVal;
   if (comparator) {
     if (typeof comparator !== "string" || !allowedComparators.includes(comparator as any)) {
@@ -84,6 +93,12 @@ export const parseComplexFilter = ({
     }
     if (rightFilterOrValue === undefined) {
       throw "Invalid $filter. Expecting a value or function after the comparator";
+    }
+    if (includes(CompareInFilterKeys, comparator) && !isObject(rightFilterOrValue)) {
+      return {
+        condition: getInFilterCondition(leftVal, columnType, comparator, rightFilterOrValue),
+        columnsUsed: Array.from(new Set(columnsUsed)),
+      };
     }
     const maybeValidComparator = comparator as keyof typeof FILTER_OPERAND_TO_SQL_OPERAND;
     let sqlOperand = FILTER_OPERAND_TO_SQL_OPERAND[maybeValidComparator];
@@ -95,10 +110,9 @@ export const parseComplexFilter = ({
 
     let rightVal =
       isObject(rightFilterOrValue) ?
-        getFuncQuery(rightFilterOrValue)
+        getFuncQuery(rightFilterOrValue).query
       : parseFilterRightValue(rightFilterOrValue, {
           selectItem: undefined,
-          expect: ["$in", "$nin"].includes(comparator) ? "csv" : undefined,
         });
     if (maybeValidComparator === "$between" || maybeValidComparator === "$notBetween") {
       if (!Array.isArray(rightVal) || rightVal.length !== 2) {
