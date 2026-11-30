@@ -69,6 +69,9 @@ const getQuery = (
     const uniqueColumns = Array.from(
       new Set(parsedRowFieldData.flatMap((row) => row.map((r) => r.escapedCol))),
     );
+    if (!uniqueColumns.length && parsedRowFieldData.length > 1) {
+      return `INSERT INTO ${escapedTableName} SELECT FROM pg_catalog.generate_series(1, ${parsedRowFieldData.length}) `;
+    }
     const values = parsedRowFieldData
       .map(
         (row) =>

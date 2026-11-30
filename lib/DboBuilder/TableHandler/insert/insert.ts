@@ -206,7 +206,7 @@ export async function insert(
     if (isArray(data) && !data.length) {
       throw "Empty insert. Provide data";
     }
-    const { query: queryWithoutRLS } = await getInsertQuery({
+    const queryWithoutRLS = await getInsertQuery({
       ...commonArgs,
       rows: isArray(data) ? data : [data],
     });

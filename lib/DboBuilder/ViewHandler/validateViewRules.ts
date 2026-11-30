@@ -11,7 +11,7 @@ export async function validateViewRules(
     forcedFilter?: AnyObject;
     dynamicFields?: UpdateRule["dynamicFields"];
     rule: "update" | "select" | "insert" | "delete";
-  }
+  },
 ) {
   const { fields, filterFields, returningFields, forcedFilter, dynamicFields, rule } = args;
 
@@ -68,15 +68,15 @@ export async function validateViewRules(
     }
   }
   if (dynamicFields) {
-    for (const dfieldRule of dynamicFields) {
+    for (const dynamicFieldRule of dynamicFields) {
       try {
-        const { fields, filter } = dfieldRule;
+        const { fields, filter } = dynamicFieldRule;
         this.parseFieldFilter(fields);
         await this.find(filter, { limit: 0 });
       } catch (e) {
         throw (
           ` issue with publish.${this.name}.${rule}.dynamicFields: \nVALUE: ` +
-          JSON.stringify(dfieldRule, null, 2) +
+          JSON.stringify(dynamicFieldRule, null, 2) +
           "\nERROR: " +
           JSON.stringify(e, null, 2)
         );

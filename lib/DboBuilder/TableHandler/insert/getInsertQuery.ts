@@ -34,7 +34,7 @@ export const getInsertQuery = async ({
       );
     }
 
-    return prepareNewData({
+    const { data, allowedCols } = prepareNewData({
       row,
       forcedData,
       allowedFields: fields,
@@ -43,60 +43,43 @@ export const getInsertQuery = async ({
       tableHandler,
       columnsAddedFromBeforeHooks,
     });
+    return { row: data, allowedCols, columnsAddedFromBeforeHooks };
   });
 
-  const allowedCols = Array.from(new Set(preparedData.flatMap((d) => d.allowedCols)));
   const { getQuery, validatedRows } = tableHandler.dataValidator.parse({
     command: "insert",
-    rows: preparedData.map((d) => d.data),
-    allowedCols,
+    rows: preparedData.map(({ row }) => row),
+    allowedCols: [...new Set(preparedData.flatMap(({ allowedCols }) => allowedCols))],
   });
-  const query = getQuery();
   const { onConflict } = insertParams ?? {};
-  let conflict_query = "";
-  let conflictColumns: string[] | undefined;
-  if (onConflict) {
-    const onConflictAction = typeof onConflict === "string" ? onConflict : onConflict.action;
-    const onConflictColumns =
-      typeof onConflict === "string" ? undefined : onConflict.conflictColumns;
-    if (onConflictAction === "DoNothing") {
-      conflict_query = " ON CONFLICT DO NOTHING ";
-    } else {
-      const firstRowKeys = Object.keys(validatedRows[0] ?? {});
-      const pkeyNames = tableHandler.columns.filter((c) => c.is_pkey).map((c) => c.name);
-      conflictColumns =
-        onConflictColumns ??
-        tableHandler.tableOrViewInfo.uniqueColumnGroups?.find((colGroup) => {
-          if (!firstRowKeys.length) {
-            throw "Cannot determine conflict columns for onConflict DoUpdate";
-          }
-          return colGroup.some((col) => {
-            return firstRowKeys.includes(col);
-          });
-        }) ??
-        pkeyNames;
+  if (!onConflict) return getQuery();
+  const action = typeof onConflict === "string" ? onConflict : onConflict.action;
+  if (action === "DoNothing") return getQuery() + " ON CONFLICT DO NOTHING";
 
-      /**
-       * Table might have multiple constraint types in which case it is mandatory to specify the conflict columns.
-       * */
-      if (!conflictColumns.length) {
-        throw "Cannot on conflict DoUpdate. No conflict columns could be determined. Please specify conflictColumns in onConflict param.";
-      }
-
-      conflict_query =
-        " " +
-        (await getConflictUpdateQuery({
-          table: tableHandler,
-          tableRules,
-          localParams,
-          rows: validatedRows,
-          conflictColumns,
-          removeDisallowedFields,
-          columnsAddedFromBeforeHooks: [
-            ...new Set(rows.flatMap((row) => row?.columnsAddedFromBeforeHooks ?? [])),
-          ],
-        }));
-    }
+  const conflictColumns =
+    typeof onConflict === "object" ?
+      onConflict.conflictColumns
+    : getConflictColumns(tableHandler, validatedRows[0]);
+  if (!conflictColumns.length) {
+    throw "Cannot on conflict DoUpdate. No conflict columns could be determined. Please specify conflictColumns in onConflict param.";
   }
-  return { query: query + conflict_query, conflictColumns, validatedRows };
+  const conflictQuery = await getConflictUpdateQuery({
+    table: tableHandler,
+    tableRules,
+    localParams,
+    rows: preparedData,
+    conflictColumns,
+    removeDisallowedFields,
+  });
+  return getQuery() + " " + conflictQuery;
+};
+
+const getConflictColumns = (table: TableHandler, firstRow: AnyObject | undefined) => {
+  const keys = Object.keys(firstRow ?? {});
+  return (
+    table.tableOrViewInfo.uniqueColumnGroups?.find((group) => {
+      if (!keys.length) throw "Cannot determine conflict columns for onConflict DoUpdate";
+      return group.some((column) => keys.includes(column));
+    }) ?? table.columns.filter((column) => column.is_pkey).map((column) => column.name)
+  );
 };
