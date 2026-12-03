@@ -13,6 +13,7 @@ export const getConflictUpdateQuery = async ({
   localParams,
   rows,
   conflictColumns,
+  useInsertDefaults,
   removeDisallowedFields,
 }: {
   table: TableHandler;
@@ -20,6 +21,7 @@ export const getConflictUpdateQuery = async ({
   localParams: LocalParams | undefined;
   rows: InsertedRowWithInfo[];
   conflictColumns: string[];
+  useInsertDefaults: boolean;
   removeDisallowedFields: boolean;
 }) => {
   const { fields, forcedData, forcedFilter, filterFields } = await table.parseUpdateRules(
@@ -34,9 +36,17 @@ export const getConflictUpdateQuery = async ({
       `ON CONFLICT DO UPDATE conflict columns must be allowed by update.filterFields on ${table.name}`,
     );
   }
-  let firstUpdate: ReturnType<typeof prepareNewData> | undefined;
+  /* Only globally writable columns can default, and beforeEach hooks see each row before SQL applies defaults. */
+  const columnsAllowingDefaults = new Set(useInsertDefaults ? fields : []);
+  for (const { commands, changedFields } of table.hooks?.beforeEach ?? []) {
+    if (commands.insert || commands.update) {
+      changedFields?.forEach((column) => columnsAllowingDefaults.delete(column));
+    }
+  }
+  const assignmentValues = new Map<string, unknown>();
+  let requiredColumns: string[] | undefined;
   for (const { row, columnsAddedFromBeforeHooks } of rows) {
-    const update = prepareNewData({
+    const { data, allowedCols } = prepareNewData({
       row: omitKeys(row, conflictColumns),
       forcedData,
       allowedFields: fields,
@@ -45,19 +55,26 @@ export const getConflictUpdateQuery = async ({
       tableHandler: table,
       columnsAddedFromBeforeHooks,
     });
-    firstUpdate ??= update;
-    if (!isEqual(update.allowedCols, firstUpdate.allowedCols)) {
-      throw new Error("All rows in an onConflict DoUpdate batch must update the same columns");
+    const requiredForRow = allowedCols.filter((column) => !columnsAllowingDefaults.has(column));
+    requiredColumns ??= requiredForRow;
+    if (!isEqual(requiredForRow, requiredColumns)) {
+      throw new Error(
+        useInsertDefaults ?
+          "useInsertDefault requires all rows to supply the same columns watched or granted by beforeEach hooks"
+        : "All rows in an onConflict DoUpdate batch must update the same columns. " +
+            'Set missingColumns: "useInsertDefault" in the onConflict object to use insert defaults for omitted columns supplied by other rows.',
+      );
     }
+    for (const column of allowedCols) assignmentValues.set(column, data[column]);
   }
-  if (!firstUpdate) throw new Error("Empty insert. Provide data");
+  if (!requiredColumns) throw new Error("Empty insert. Provide data");
   const target = `ON CONFLICT (${conflictColumns.map(asName).join(", ")})`;
-  if (!firstUpdate.allowedCols.length) return `${target} DO NOTHING`;
+  if (!assignmentValues.size) return `${target} DO NOTHING`;
   const forcedColumns = new Set(Object.keys(forcedData ?? {}).map(asName));
   const { getAssignments } = table.dataValidator.parse({
     command: "update",
-    rows: [firstUpdate.data],
-    allowedCols: firstUpdate.allowedCols,
+    rows: [Object.fromEntries(assignmentValues)],
+    allowedCols: [...assignmentValues.keys()],
   });
   const [assignments] = getAssignments(({ escapedCol, escapedVal }) =>
     forcedColumns.has(escapedCol) ? escapedVal : `EXCLUDED.${escapedCol}`,

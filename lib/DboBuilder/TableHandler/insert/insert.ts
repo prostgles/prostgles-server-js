@@ -1,5 +1,10 @@
 import type { AnyObject, InsertParams } from "prostgles-types";
-import { getJSONBSchemaValidationError, getSerialisableError, isObject } from "prostgles-types";
+import {
+  getJSONBSchemaValidationError,
+  getSerialisableError,
+  insertOnConflictSchema,
+  isObject,
+} from "prostgles-types";
 import type { ParsedTableRule } from "../../../PublishParser/PublishParser";
 import { isArray } from "../../../utils/utils";
 import type { LocalParams } from "../../DboBuilder";
@@ -272,21 +277,7 @@ export async function insert(
 
 const validateInsertParams = (params: InsertParams | undefined) => {
   const { onConflict, returnType, returning } = params ?? {};
-  const onConflictValidation = getJSONBSchemaValidationError(
-    {
-      oneOf: [
-        { enum: ["DoNothing", "DoUpdate"] },
-        {
-          type: {
-            action: { enum: ["DoNothing", "DoUpdate"] },
-            conflictColumns: { arrayOf: "string" },
-          },
-        },
-      ],
-      optional: true,
-    },
-    onConflict,
-  );
+  const onConflictValidation = getJSONBSchemaValidationError(insertOnConflictSchema, onConflict);
   if (onConflictValidation.error !== undefined) {
     throw `Invalid onConflict: ${onConflictValidation.error}`;
   }

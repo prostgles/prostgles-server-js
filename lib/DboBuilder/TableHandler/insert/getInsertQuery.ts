@@ -53,13 +53,12 @@ export const getInsertQuery = async ({
   });
   const { onConflict } = insertParams ?? {};
   if (!onConflict) return getQuery();
-  const action = typeof onConflict === "string" ? onConflict : onConflict.action;
-  if (action === "DoNothing") return getQuery() + " ON CONFLICT DO NOTHING";
+  const conflictUpdate =
+    typeof onConflict === "object" && onConflict.action === "DoUpdate" ? onConflict : undefined;
+  if (!conflictUpdate && onConflict !== "DoUpdate") return getQuery() + " ON CONFLICT DO NOTHING";
 
   const conflictColumns =
-    typeof onConflict === "object" ?
-      onConflict.conflictColumns
-    : getConflictColumns(tableHandler, validatedRows[0]);
+    conflictUpdate?.conflictColumns ?? getConflictColumns(tableHandler, validatedRows[0]);
   if (!conflictColumns.length) {
     throw "Cannot on conflict DoUpdate. No conflict columns could be determined. Please specify conflictColumns in onConflict param.";
   }
@@ -69,6 +68,7 @@ export const getInsertQuery = async ({
     localParams,
     rows: preparedData,
     conflictColumns,
+    useInsertDefaults: conflictUpdate?.missingColumns === "useInsertDefault",
     removeDisallowedFields,
   });
   return getQuery() + " " + conflictQuery;

@@ -128,6 +128,11 @@ export const testConflictUpdates = async (db: DB) => {
         await db.none(`TRUNCATE ${table} RESTART IDENTITY CASCADE; INSERT INTO ${table} (id, value, owner) VALUES
           (1, 'old', 'alice'), (2, 'private', 'bob'), (3, 'old', 'alice')`);
       };
+      const useInsertDefaults = {
+        action: "DoUpdate",
+        conflictColumns: ["id"],
+        missingColumns: "useInsertDefault",
+      } satisfies InsertParams["onConflict"];
       for (const onConflict of [
         "DoUpdate",
         { action: "DoUpdate", conflictColumns: ["id"] },
@@ -184,7 +189,7 @@ export const testConflictUpdates = async (db: DB) => {
             for (const returnType of [undefined, "statement"] as const) {
               await assert.rejects(
                 handler.insertMany!(rows, { onConflict: "DoUpdate", returnType }),
-                { message: /must update the same columns/ },
+                { message: /must update the same columns.*missingColumns: "useInsertDefault"/ },
               );
             }
           }
@@ -205,6 +210,48 @@ export const testConflictUpdates = async (db: DB) => {
           assert.equal((await db.one(`SELECT value FROM ${table} WHERE id = 1`)).value, "old");
         },
       );
+      await t.test(
+        "useInsertDefault applies insert defaults only to columns used in the batch",
+        async () => {
+          await seed();
+          await db.none(`UPDATE ${table} SET secret = 'stored' WHERE id = 2`);
+          const rows = await instance!.db[table]!.insertMany!(
+            [
+              { id: 2, value: "edited", owner: undefined },
+              { id: 1, owner: null },
+              { id: 3 },
+              { id: 4, value: "new" },
+            ],
+            {
+              onConflict: useInsertDefaults,
+              returning: ["id", "value", "owner", "secret"],
+            },
+          );
+          assert.deepEqual(rows, [
+            { id: 2, value: "edited", owner: "alice", secret: "stored" },
+            { id: 1, value: null, owner: null, secret: "hidden" },
+            { id: 3, value: null, owner: "alice", secret: "hidden" },
+            { id: 4, value: "new", owner: "alice", secret: "hidden" },
+          ]);
+        },
+      );
+      await t.test("nested inserts scope useInsertDefault to each root row", async () => {
+        await seed();
+        await instance!.db[table]!.insertMany!(
+          [
+            { id: 1, owner: null, [`${schema}.children`]: [{ id: 1 }] },
+            { id: 2, value: "edited" },
+          ],
+          { onConflict: useInsertDefaults },
+        );
+        assert.deepEqual(
+          await db.any(`SELECT value, owner FROM ${table} WHERE id <= 2 ORDER BY id`),
+          [
+            { value: "old", owner: null },
+            { value: "edited", owner: "bob" },
+          ],
+        );
+      });
       await t.test("each default-only row gets its own generated key", async () => {
         await seed();
         const rows = await instance!.db[table]!.insertMany!([{}, {}], {
@@ -470,6 +517,54 @@ export const testConflictUpdates = async (db: DB) => {
           }
         },
       );
+      await t.test("useInsertDefault respects update rules and beforeEach hooks", async () => {
+        await seed();
+        await instance!.update({
+          tableHooks: {
+            [table]: {
+              beforeEach: [
+                {
+                  commands: { insert: 1, update: 1 },
+                  validate: ({ data }) =>
+                    data.id === 3 ? { row: { ...data, secret: "from hook" } } : undefined,
+                },
+                {
+                  commands: { insert: 1, update: 1 },
+                  changedFields: ["value"],
+                  validate: () => {},
+                },
+              ],
+            },
+          },
+        });
+        const handler = await client();
+        const options = {
+          onConflict: useInsertDefaults,
+          removeDisallowedFields: true,
+        };
+        const rows = await handler.insertMany!(
+          [
+            { id: 1, value: "edited" },
+            { id: 2, value: "filtered" },
+            { id: 4, value: "new", owner: "alice" },
+          ],
+          { ...options, returning: ["id", "stamp"] },
+        );
+        assert.deepEqual(rows, [
+          { id: 1, stamp: "updated" },
+          { id: 4, stamp: "inserted" },
+        ]);
+        await assert.rejects(
+          handler.insertMany!([{ id: 1, secret: "ignored" }, { id: 3 }], options),
+          { message: /columns watched or granted by beforeEach/ },
+        );
+        assert.equal((await db.one(`SELECT secret FROM ${table} WHERE id = 1`)).secret, "hidden");
+        await assert.rejects(
+          handler.insertMany!([{ id: 1 }, { id: 4, value: "rejected" }], options),
+          { message: /columns watched or granted by beforeEach/ },
+        );
+        assert.equal((await db.one(`SELECT value FROM ${table} WHERE id = 1`)).value, "edited");
+      });
       await t.test("ordinary inserts, updates and DoNothing keep their commands", async () => {
         await seed();
         await instance!.update({
