@@ -21,7 +21,7 @@
     "test:e2e": "cd tests/ && ./test.sh",
     "test": "npm run test:lib && npm run test:e2e && npm run generate-docs",
     "generate-docs": "rm -f ./docs/*.md && cd docs/utils && npm start",
-    "release": "npm version patch && git push --follow-tags && npm publish",
+    "release": "npm version patch && git push --follow-tags && npm publish --browser=false",
     "circular-deps": "tsc && npx madge --circular  ."
   },
   "repository": {
