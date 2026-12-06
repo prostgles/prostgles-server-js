@@ -1,6 +1,6 @@
 import pgPromise from "pg-promise";
 import type { ColumnInfo, PG_COLUMN_UDT_DATA_TYPE } from "prostgles-types";
-import { includes, isObject } from "prostgles-types";
+import { _PG_numbers_str, includes, isObject } from "prostgles-types";
 import { asNameAlias } from "../../../utils/asNameAlias";
 import { HASHING_FUNCTIONS } from "./HASHING_FUNCTIONS";
 import { TEXT_FUNCTIONS } from "./TEXT_FUNCTIONS";
@@ -785,11 +785,21 @@ export const FUNCTIONS: FunctionSpec[] = [
   asFunction({
     name: "$jsonb_build_object",
     type: "function",
+    description: "Project columns into a JSONB object, preserving exact numeric values as strings.",
     numArgs: 22,
     minCols: 1,
     singleColArg: false,
     getFields: (args) => args,
-    getQuery: ({ args, tableAliasRaw: tableAlias }) => {
+    getQuery: ({ args, tableAliasRaw: tableAlias, allColumns }) => {
+      /* Use JSON strings to preserve numeric precision in JavaScript. */
+      const numericCasts = new Map(
+        allColumns.map(({ name, udt_name, element_udt_name }) => [
+          name,
+          includes(_PG_numbers_str, udt_name) ? "::text"
+          : includes(_PG_numbers_str, element_udt_name) ? "::text[]"
+          : "",
+        ]),
+      );
       /* PostgreSQL accepts 100 function arguments, two per key/value pair. */
       const columnsPerObject = 50;
       const objects: string[] = [];
@@ -798,7 +808,7 @@ export const FUNCTIONS: FunctionSpec[] = [
           .slice(offset, offset + columnsPerObject)
           .map(
             (column) =>
-              `${asValue(column)}, ${asNameAlias(column, tableAlias)}`,
+              `${asValue(column)}, ${asNameAlias(column, tableAlias)}${numericCasts.get(column) ?? ""}`,
           );
         objects.push(`jsonb_build_object(${pairs.join(", ")})`);
       }

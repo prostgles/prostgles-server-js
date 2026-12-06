@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import prostgles, { type DB } from "prostgles-server";
+import { pickKeys } from "prostgles-types";
 
 export const testColumnSearch = (db: DB) =>
   test("column search suggestions round-trip through membership filters", async () => {
@@ -15,6 +16,7 @@ export const testColumnSearch = (db: DB) =>
         ARRAY['a,b', 'NULL', NULL, 'it''s ready'] AS labels,
         ARRAY['e2196dac-553a-4861-89a0-a06ae4c64163']::uuid[] AS uuids,
         ARRAY[1.250, 0.00000001, 12345678901234567.89] AS decimals,
+        9007199254740993123456.125::numeric AS capacity, 9007199254740993::bigint AS counter,
         ARRAY[timestamp '2026-11-29 00:00:00.123456'] AS timestamps,
         false AS enabled, 0 AS number
         WHERE copies.i <= 2
@@ -44,6 +46,17 @@ export const testColumnSearch = (db: DB) =>
         const row = await samples.findOne!(present);
         assert.ok(row);
         assert.deepEqual(row.decimals, ["1.250", "0.00000001", "12345678901234567.89"]);
+        /* A projected action row must round-trip through the same lookup filter as a direct select. */
+        const lookupColumns = ["capacity", "counter", "number"];
+        const projected = await samples.findOne!(present, {
+          select: {
+            lookup: { $jsonb_build_object: lookupColumns },
+            arrays: { $jsonb_build_object: ["decimals"] },
+          },
+        });
+        assert.deepEqual(projected?.lookup, pickKeys(row, lookupColumns));
+        assert.deepEqual(projected.arrays, { decimals: row.decimals });
+        assert.equal(await samples.count!(projected.lookup), 2);
         for (const [column, value] of Object.entries(row)) {
           const suggestions = await samples.find!(present, { select: [column], groupBy: true });
           assert.deepEqual(suggestions, [{ [column]: value }], column);
