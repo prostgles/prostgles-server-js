@@ -15,6 +15,7 @@ import { getTableColumns } from "./getColumnSQLDefinitionQuery";
 import type { TableConfigurator } from "./TableConfigurator";
 import { getTableCheckBranches, getTableCheckConstraint } from "./getTableCheck";
 import { CREATE_UUID_OR_NULL_SQL } from "../Audit/getAuditJobIdSQL";
+import { getCreateViewQuery } from "./getCreateViewQuery";
 
 export const initTableConfig = async function (this: TableConfigurator, db: DBorTx = this.db) {
   this.initialising = true;
@@ -24,14 +25,15 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
   const queryHistory: string[] = [];
   let queries: string[] = [];
   const foreignKeyQueries: string[] = [];
+  const views: { name: string; query: string }[] = [];
   const makeQuery = (q: string[]) =>
     q
       .filter((v) => v.trim().length)
       .map((v) => (v.trim().endsWith(";") ? v : `${v};`))
       .join("\n");
-  const runQueries = async (_queries = queries) => {
-    let q = makeQuery(queries);
-    if (!_queries.some((q) => q.trim().length)) {
+  const runQueries = async (batch = queries, connection = db) => {
+    let q = makeQuery(batch);
+    if (!q) {
       return 0;
     }
     q = `/* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */ \n\n` + q;
@@ -44,7 +46,7 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
     });
     const now = Date.now();
     console.warn("Running queries: ", q);
-    await db.multi(q).catch((err) => {
+    await connection.multi(q).catch((err) => {
       /* Keep the offending key in the schema initialization error. */
       if (err.code === "23503" && err.detail) err.message += `\n${err.detail}`;
       log({ err, q });
@@ -58,7 +60,6 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
       data: { q },
     });
     changedSchema = true;
-    _queries = [];
     queries = [];
     return 1;
   };
@@ -83,9 +84,12 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
 
   /* Create lookup tables */
   for (const [tableNameRaw, tableConf] of Object.entries(this.config)) {
-    const tableName = asName(tableNameRaw);
-
-    if ("isLookupTable" in tableConf && Object.keys(tableConf.isLookupTable.values).length) {
+    if (tableConf.view !== undefined) {
+      views.push({ name: tableNameRaw, query: tableConf.view });
+      continue;
+    }
+    if (tableConf.isLookupTable && Object.keys(tableConf.isLookupTable.values).length) {
+      const tableName = asName(tableNameRaw);
       const { dropIfExists = false, dropIfExistsCascade = false } = tableConf;
       const isDropped = dropIfExists || dropIfExistsCascade;
 
@@ -167,6 +171,7 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
 
   /* Create/Alter columns */
   for (const [tableName, tableConf] of Object.entries(this.config)) {
+    if (tableConf.view !== undefined) continue;
     const tableExists = await getTableExists(db, tableName);
     const ALTER_TABLE_Q = `ALTER TABLE ${asName(tableName)}`;
 
@@ -177,7 +182,7 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
 
     /* isLookupTable table has already been created */
     const tableColumnDefinition =
-      "isLookupTable" in tableConf ? undefined : (
+      tableConf.isLookupTable ? undefined : (
         await getTableColumnQueries({
           db,
           tableConf,
@@ -311,6 +316,18 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
 
       return Promise.reject(err);
     }
+  }
+
+  if (views.length) {
+    await db.tx(async (transaction) => {
+      await transaction.any(
+        "SELECT pg_advisory_xact_lock(hashtextextended('prostgles.tableConfig.views', 0))",
+      );
+      for (const { name, query } of views) {
+        const createView = await getCreateViewQuery(transaction, name, query);
+        if (createView) await runQueries([createView], transaction);
+      }
+    });
   }
 
   if (db !== this.db) return queryHistory;

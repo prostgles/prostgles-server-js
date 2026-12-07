@@ -54,7 +54,7 @@ export const syncTableTriggers = async (
           table.privileges.update &&
           publishNeedsCapture(prostgles.opts.publish, table.name)));
     return {
-      tableIdent: table.escaped_identifier,
+      table,
       triggers: {
         ...config[table.name]?.triggers,
         ...auditTriggers?.[table.name]?.triggers,
@@ -68,14 +68,9 @@ export const syncTableTriggers = async (
   });
   const getQueries = async (transaction: Pick<DB, "any">) => {
     const queries: string[] = [];
-    for (const { tableIdent, triggers } of tableTriggers) {
+    for (const { table, triggers } of tableTriggers) {
       queries.push(
-        ...(await getTableTriggerQueries(
-          transaction,
-          tableIdent,
-          triggers,
-          managedTriggerPrefixes,
-        )),
+        ...(await getTableTriggerQueries(transaction, table, triggers, managedTriggerPrefixes)),
       );
     }
     return queries;

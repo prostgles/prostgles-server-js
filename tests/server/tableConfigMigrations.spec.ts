@@ -9,10 +9,112 @@ import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/ge
 import {
   loadTableConfigMigrations,
   type ProstglesInitOptions,
+  type TableConfig,
   type TableConfigMigration,
 } from "prostgles-server";
 
 export const testTableConfigMigrations = async (parentDb: DB) => {
+  await test("tableConfig creates dependent views, adopts existing views and updates compatible queries", async () => {
+    await withMigrationDatabase(parentDb, async ({ db, start }) => {
+      const activeRecords = 'reports."Active records"';
+      await db.none(`CREATE SCHEMA reports;
+        CREATE VIEW ${activeRecords} WITH (security_barrier = true) AS SELECT 0 AS id`);
+      const tableConfig = {
+        [activeRecords]: {
+          view: "WITH active AS (SELECT id FROM records WHERE enabled) SELECT * FROM active",
+        },
+        record_count: {
+          view: `SELECT count(*)::int AS total FROM ${activeRecords}`,
+          triggers: {
+            after_count_insert: {
+              type: "after",
+              forEach: "statement",
+              actions: ["insert"],
+              query: "BEGIN RETURN NULL; END;",
+            },
+          },
+          onMount: async ({ dbo }) => assert.ok(await dbo.record_count!.findOne()),
+        },
+        records: {
+          columns: { id: "INT PRIMARY KEY", enabled: "BOOLEAN NOT NULL" },
+        },
+      } satisfies TableConfig;
+      const lookupView = { ...tableConfig.record_count, isLookupTable: { values: {} } };
+      /* @ts-expect-error A composed view definition cannot also configure a lookup table. */
+      void (lookupView satisfies TableConfig[string]);
+      const options = {
+        tableConfig,
+        schemaFilter: { public: 1, reports: 1 },
+      } satisfies Partial<ProstglesInitOptions>;
+      const readView = () =>
+        db.one("SELECT oid, reloptions FROM pg_class WHERE oid = $1::regclass", [activeRecords]);
+      const getRecordCount = async () =>
+        (await db.one<{ total: number }>("SELECT total FROM record_count")).total;
+      const original = await readView();
+      await start(options);
+      assert.ok(
+        await db.oneOrNone(`SELECT 1 FROM pg_trigger WHERE tgrelid = 'record_count'::regclass
+          AND tgfoid = 'after_count_insert()'::regprocedure AND tgnewtable IS NULL`),
+      );
+      await db.none("INSERT INTO records VALUES (1, true), (2, false)");
+      assert.equal(await getRecordCount(), 1);
+      assert.deepEqual(await readView(), original);
+
+      /* Equivalent SQL can be reapplied while a reader holds both views open. */
+      tableConfig[activeRecords].view += " /* same query */";
+      await db.tx(async (reader) => {
+        await reader.any("SELECT * FROM record_count");
+        await start(options);
+      });
+
+      tableConfig[activeRecords].view = "SELECT id FROM records";
+      await start({
+        ...options,
+        tableConfigMigrations: { version: 1, onMigrate: () => assert.fail("unexpected migration") },
+      });
+      assert.equal(await getRecordCount(), 2);
+      assert.deepEqual(await readView(), original);
+
+      tableConfig[activeRecords].view = "SELECT id FROM records WHERE enabled";
+      tableConfig.record_count.view = "SELECT 'invalid'::text AS total";
+      await assert.rejects(start(options), /cannot change data type of view column/);
+      assert.equal(await getRecordCount(), 2);
+    });
+  });
+
+  await test("tableConfig reconciles explicit view check options and preserves existing options", async () => {
+    await withMigrationDatabase(parentDb, async ({ db, start }) => {
+      const select = "SELECT id FROM records WHERE id > 0";
+      await db.none(`CREATE TABLE records (id int);
+        CREATE VIEW positive_records WITH (security_barrier = true) AS ${select}`);
+      const tableConfig = {
+        positive_records: { view: `${select} WITH LOCAL CHECK OPTION` },
+      } satisfies TableConfig;
+      const readOptions = async () =>
+        (
+          await db.one<{ reloptions: string[] }>(
+            "SELECT reloptions FROM pg_class WHERE oid = 'positive_records'::regclass",
+          )
+        ).reloptions.sort();
+
+      await start({ tableConfig });
+      assert.deepEqual(await readOptions(), ["check_option=local", "security_barrier=true"]);
+      await assert.rejects(db.none("INSERT INTO positive_records VALUES (0)"), { code: "44000" });
+      tableConfig.positive_records.view = `${select} WITH CASCADED CHECK OPTION`;
+      await start({ tableConfig });
+      assert.deepEqual(await readOptions(), ["check_option=cascaded", "security_barrier=true"]);
+
+      tableConfig.positive_records.view =
+        "SELECT id FROM records WHERE id > 1 WITH CASCADED CHECK OPTION";
+      await start({ tableConfig });
+      await assert.rejects(db.none("INSERT INTO positive_records VALUES (1)"), { code: "44000" });
+      tableConfig.positive_records.view = select;
+      await start({ tableConfig });
+      assert.deepEqual(await readOptions(), ["check_option=cascaded", "security_barrier=true"]);
+      await db.none("INSERT INTO positive_records VALUES (1)");
+    });
+  });
+
   await test("tableConfig migrations roll back data, schema, triggers and history before retrying", async () => {
     await withMigrationDatabase(parentDb, async ({ db, start }) => {
       const originalConfig = {
@@ -381,7 +483,7 @@ export const testTableConfigMigrations = async (parentDb: DB) => {
     });
   });
 
-  await test("tableConfig numbered migrations require a baseline for tables outside the search path", async () => {
+  await test("tableConfig numbered migrations require a baseline for tables and views outside the search path", async () => {
     await withMigrationDatabase(parentDb, async ({ db, start }) => {
       await db.none("CREATE SCHEMA existing_app; CREATE TABLE existing_app.records (id INT)");
       const migrations: TableConfigMigration[] = [
@@ -391,6 +493,10 @@ export const testTableConfigMigrations = async (parentDb: DB) => {
           run: () => assert.fail("Baselined migration ran"),
         },
       ];
+      await assert.rejects(start({ tableConfigMigrations: { migrations } }), /explicit baseline/);
+      await db.none(
+        "DROP TABLE existing_app.records; CREATE VIEW existing_app.records AS SELECT 1 AS id",
+      );
       await assert.rejects(start({ tableConfigMigrations: { migrations } }), /explicit baseline/);
       await start({ tableConfigMigrations: { migrations, baseline: 1 } });
       assert.equal((await db.one("SELECT baselined FROM schema_version")).baselined, true);

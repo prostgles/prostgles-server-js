@@ -65,7 +65,7 @@ export const getDataType = ({
   };
 
   const tableConfig = config && config[tableOrView.name];
-  if (tableConfig && "isLookupTable" in tableConfig && column.is_pkey) {
+  if (tableConfig?.isLookupTable && column.is_pkey) {
     const enumValues = Object.keys(tableConfig.isLookupTable.values);
     return buildEnumTypeDefinition(enumValues);
   }

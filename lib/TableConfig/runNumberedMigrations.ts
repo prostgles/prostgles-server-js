@@ -52,20 +52,20 @@ export const runNumberedMigrations = async (
   const hasLegacyHistory = history.some((row) => row.name === null);
   let baselineVersion: number | undefined;
   if (!appliedMigrations.length) {
-    const { exists: hasExistingTables } = await transaction.one<{
+    const { exists: hasExistingRelations } = await transaction.one<{
       exists: boolean;
     }>(
       `
       SELECT EXISTS (
         SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind IN ('r', 'p') AND left(n.nspname, 3) <> 'pg_'
+        WHERE c.relkind IN ('r', 'p', 'v') AND left(n.nspname, 3) <> 'pg_'
           AND n.nspname NOT IN ('information_schema', 'prostgles')
           AND c.oid <> to_regclass($1)
       ) AS exists
     `,
       [versionTable],
     );
-    if ((hasExistingTables || hasLegacyHistory) && baseline === undefined) {
+    if ((hasExistingRelations || hasLegacyHistory) && baseline === undefined) {
       throw new Error(
         "Existing database has no numbered migration history; specify an explicit baseline",
       );

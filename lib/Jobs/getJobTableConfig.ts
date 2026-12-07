@@ -16,9 +16,10 @@ export const getJobTableConfig = (
   if (configuredJobs !== prostgles.opts.tableConfig?.[tableName]) {
     throw new Error("The jobs table name is already used by another managed table");
   }
-  if (configuredJobs && "isLookupTable" in configuredJobs) {
+  if (configuredJobs?.isLookupTable) {
     throw new Error("The jobs table cannot be a lookup table");
   }
+  if (configuredJobs?.view !== undefined) throw new Error("The jobs table cannot be a view");
   const additionalColumnChecks = Object.fromEntries(
     getKeys(configuredJobs?.columns ?? {})
       .filter((column) => !Object.hasOwn(jobTableConfig.columns, column))

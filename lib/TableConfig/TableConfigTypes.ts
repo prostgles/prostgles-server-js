@@ -303,6 +303,23 @@ export type TableDefinition<LANG_IDS = { en: 1 }> = BaseTableDefinition & {
   };
 };
 
+export type ViewDefinition = Pick<
+  TableDefinition,
+  "info" | "getJoins" | "allowMultiHopJoins" | "publishRestrictions" | "triggers" | "onMount"
+> & {
+  /**
+   * SELECT or WITH query defining a PostgreSQL view. Use its dbo identifier as the key,
+   * e.g. active_projects or reports."Active Projects".
+   * Views are applied after tables, in declaration order. PostgreSQL's CREATE OR REPLACE
+   * rules apply to updates. Use a migration to rename, remove or retype output columns.
+   * An explicit WITH CHECK OPTION updates the check. Omitted view options are preserved.
+   */
+  view: string;
+  isLookupTable?: never;
+};
+
 export type TableConfig<LANG_IDS = { en: 1 }> = {
-  [table_name: string]: TableDefinition<LANG_IDS> | LookupTableDefinition<LANG_IDS>;
+  [table_name: string]:
+    | StrictUnion<TableDefinition<LANG_IDS> | ViewDefinition>
+    | (LookupTableDefinition<LANG_IDS> & { view?: never });
 };

@@ -68,7 +68,10 @@ export const getFileTableConfig = (
   );
   const userFileTableConfig = tableConfig?.[fileTableName];
   if (userFileTableConfig) {
-    if ("isLookupTable" in userFileTableConfig) {
+    if (userFileTableConfig.view !== undefined) {
+      throw new Error(`FileManager table (${fileTableName}) cannot be a view`);
+    }
+    if (userFileTableConfig.isLookupTable) {
       throw new Error(
         `FileManager table name (${fileTableName}) cannot have isLookupTable set in tableConfig`,
       );

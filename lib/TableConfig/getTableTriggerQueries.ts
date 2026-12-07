@@ -1,5 +1,6 @@
 import { as } from "pg-promise";
 import { asName } from "prostgles-types";
+import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
 import type { DB } from "../initProstgles";
 import type { BaseTableDefinition } from "./TableConfigTypes";
 import { getManagedTriggerName, MUTATION_TRIGGER_PREFIX } from "./managedTriggerNames";
@@ -7,7 +8,7 @@ import { getManagedTriggerName, MUTATION_TRIGGER_PREFIX } from "./managedTrigger
 /** Compare actual definitions so unchanged triggers do not cause schema refreshes. */
 export const getTableTriggerQueries = async (
   db: Pick<DB, "any">,
-  tableIdent: string,
+  { escaped_identifier: tableIdent, is_view }: Pick<TableSchema, "escaped_identifier" | "is_view">,
   triggers: BaseTableDefinition["triggers"],
   managedTriggerPrefixes: readonly string[],
 ): Promise<string[]> => {
@@ -57,7 +58,10 @@ export const getTableTriggerQueries = async (
       }
       const triggerIdent = asName(name);
       const hasTransitionTables =
-        trigger.forEach === "statement" && trigger.type === "after" && action !== "truncate";
+        !is_view &&
+        trigger.forEach === "statement" &&
+        trigger.type === "after" &&
+        action !== "truncate";
       const oldTable = hasTransitionTables && action !== "insert" ? "old_table" : null;
       const newTable = hasTransitionTables && action !== "delete" ? "new_table" : null;
       const transitionTables =

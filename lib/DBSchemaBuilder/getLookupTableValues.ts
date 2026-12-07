@@ -20,7 +20,7 @@ export const getLookupTableValues = ({
   visited.add(column);
 
   const tableConfig = config[tableOrView.name];
-  if (tableConfig && "isLookupTable" in tableConfig && column.is_pkey) {
+  if (tableConfig?.isLookupTable && column.is_pkey) {
     return Object.keys(tableConfig.isLookupTable.values);
   }
 

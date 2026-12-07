@@ -12,6 +12,9 @@ export const getTableConfigSchemaQueries = async (
   opts: SchemaRelatedOptions,
   { asName, db }: Pick<Awaited<ReturnType<typeof getSchemaUtils>>, "asName" | "db">,
 ) => {
+  if (Object.values(opts.tableConfig ?? {}).some(({ view }) => view !== undefined)) {
+    throw new Error("The experimental schema diff runner does not support configured views");
+  }
   // const fileTableSchema = getFileTableConfig(opts);
   // const fileTableSchemaQuery = fileTableSchema?.queries.join("\n") ?? "";
   const migrations = await tableConfigWithMigrations(db, opts, "");
@@ -92,7 +95,7 @@ const getTableQueries = async (
   escapedTableNameMapObj: Record<string, string>,
   db: DB,
 ) => {
-  if ("isLookupTable" in tableConf && Object.keys(tableConf.isLookupTable.values).length) {
+  if (tableConf.isLookupTable && Object.keys(tableConf.isLookupTable.values).length) {
     const { isLookupTable } = tableConf;
 
     const rows: Record<string, string | number>[] = Object.entries(isLookupTable.values).map(
