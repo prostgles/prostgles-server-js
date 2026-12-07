@@ -105,6 +105,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           checkpoint,
           progress,
           progressMessage,
+          progressWithMessage,
           fail,
           params,
           user,
@@ -162,7 +163,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const numericProgress = (await instance!.jobs.get(run.id))!;
             assert.deepEqual(numericProgress.progress_numeric, { done: 1, total: 2 });
             assert.equal(numericProgress.progress_message, null);
-            await progressMessage("Complete");
+            await progressWithMessage(2, 2, "Complete");
             return;
           }
           await progress(0, 0);
@@ -1071,13 +1072,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         assert.deepEqual(completed.output, { attempt: 2 });
       });
       await t.test(
-        "message and numeric progress are independent and numeric progress is typed",
+        "reports numeric progress and its message together or independently",
         async () => {
           const { job } = await insert({ mode: "progress" });
           const completed = await status(job.id, "succeeded");
           assert.equal(completed.progress_message, "Complete");
           assert.equal(completed.output, null);
-          assert.deepEqual(completed.progress_numeric, { done: 1, total: 2 });
+          assert.deepEqual(completed.progress_numeric, { done: 2, total: 2 });
           for (const progress of [
             { done: 1 },
             { total: 1 },

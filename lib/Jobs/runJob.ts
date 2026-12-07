@@ -73,28 +73,32 @@ export const runJob = async (
       : undefined;
     if (definition.trigger.type === "row" && !row)
       throw new PermanentJobError("Job row is missing or not permitted");
+    const progress = async (done: number, total: number, message?: string | null) => {
+      if (
+        !Number.isFinite(done) ||
+        done < 0 ||
+        !Number.isFinite(total) ||
+        total < 0 ||
+        done > total
+      ) {
+        throw new Error(
+          "Invalid job progress. Expecting 0 <= done <= total and total must be finite.",
+        );
+      }
+      await write(
+        "progress_numeric = ${progress:json}" +
+          (message === undefined ? "" : ", progress_message = ${message}"),
+        { progress: { done, total }, message },
+      );
+    };
     const jobContext: JobContext<void, string | undefined, ParamsSchema, unknown> = {
       ...context,
       row,
       params: job.params,
       run: { id: job.id, attempt: job.attempts, reason: job.attempts > 1 ? "retry" : job.reason },
       signal: controller.signal,
-      progress: async (done, total) => {
-        if (
-          !Number.isFinite(done) ||
-          done < 0 ||
-          !Number.isFinite(total) ||
-          total < 0 ||
-          done > total
-        ) {
-          throw new Error(
-            "Invalid job progress. Expecting 0 <= done <= total and total must be finite.",
-          );
-        }
-        await write("progress_numeric = ${progress:json}", {
-          progress: { done, total },
-        });
-      },
+      progress,
+      progressWithMessage: progress,
       progressMessage: (message) => write("progress_message = ${message}", { message }),
       checkpoint: {
         get: async <C>() => {

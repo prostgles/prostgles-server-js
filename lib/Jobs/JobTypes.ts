@@ -89,6 +89,8 @@ export type JobContext<
   /** Cancellation and timeouts are cooperative: handlers must observe this signal. */
   signal: AbortSignal;
   progress: (done: number, total: number) => Promise<void>;
+  /** Update the numeric progress and message in a single write. */
+  progressWithMessage: (done: number, total: number, message: string | null) => Promise<void>;
   progressMessage: (message: string | null) => Promise<void>;
   checkpoint: { get<C>(): Promise<C | undefined>; set<C>(value: C): Promise<void> };
   fail: (reason: string) => never;
