@@ -17,20 +17,17 @@ export const getDbTypes = async (db: DBorTx) => {
       relid, 
       relname, 
       schemaname, 
-      array_to_json(array_agg(c.column_name) FILTER (WHERE c.column_name IS NOT NULL)) as pkey_columns
+      array_agg(a.attname::text ORDER BY array_position(pkey.conkey, a.attnum))
+        FILTER (WHERE a.attname IS NOT NULL) as pkey_columns
     FROM pg_catalog.pg_statio_user_tables t
-    LEFT JOIN (
-      SELECT a.attname as column_name, i.indrelid as table_oid
-      FROM   pg_index i
-      JOIN   pg_attribute a ON a.attrelid = i.indrelid
-        AND a.attnum = ANY(i.indkey)
-      WHERE i.indisprimary
-    ) c
-    ON t.relid = c.table_oid
+    LEFT JOIN pg_catalog.pg_constraint pkey ON pkey.conrelid = t.relid AND pkey.contype = 'p'
+    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.relid AND a.attnum = ANY(pkey.conkey)
     GROUP BY relid, relname, schemaname
   `);
-  const dataTypesMap = new Map(dataTypes.map((dt) => [Number(dt.oid), dt]));
-  const userTablesMap = new Map(userTables.map((t) => [Number(t.relid), t]));
+  const dataTypesMap = new Map(dataTypes.map((dataType) => [Number(dataType.oid), dataType]));
+  const userTablesMap = new Map(
+    userTables.map((tableEntry) => [Number(tableEntry.relid), tableEntry]),
+  );
   const userTableColumns = await db.any<{
     relid: number;
     schemaname: string;

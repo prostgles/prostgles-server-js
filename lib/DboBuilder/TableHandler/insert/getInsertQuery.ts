@@ -79,7 +79,7 @@ const getConflictColumns = (table: TableHandler, firstRow: AnyObject | undefined
   return (
     table.tableOrViewInfo.uniqueColumnGroups?.find((group) => {
       if (!keys.length) throw "Cannot determine conflict columns for onConflict DoUpdate";
-      return group.some((column) => keys.includes(column));
+      return group.every((column) => keys.includes(column));
     }) ?? table.columns.filter((column) => column.is_pkey).map((column) => column.name)
   );
 };

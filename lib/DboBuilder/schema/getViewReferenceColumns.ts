@@ -7,6 +7,7 @@ export const getViewReferenceColumns = async (
   table: TableSchema,
   tableSchemaList: TableSchema[],
   db: DBorTx,
+  getViewDbTypes = getDbTypes,
 ) => {
   const viewReferenceColumns: Pick<TableSchemaColumn, "name" | "references">[] = [];
   if (!table.is_view || !table.view_definition) {
@@ -17,11 +18,15 @@ export const getViewReferenceColumns = async (
       table.view_definition.endsWith(";") ?
         table.view_definition.slice(0, -1)
       : table.view_definition;
-    const viewFieldsWithInfo = await db.tx(async (transaction) => {
+    const { viewFieldsWithInfo, userTablesMap } = await db.tx(async (transaction) => {
       const { fields } = await transaction.result(
         `SELECT * FROM \n ( ${view_definition} \n) t LIMIT 0`,
       );
-      return getDetailedFieldInfo(await getDbTypes(transaction), fields);
+      const dbTypes = await getViewDbTypes(transaction);
+      return {
+        viewFieldsWithInfo: getDetailedFieldInfo(dbTypes, fields),
+        userTablesMap: dbTypes.userTablesMap,
+      };
     });
     const viewTables = tableSchemaList.filter((r) =>
       viewFieldsWithInfo.some((f) => f.tableID === r.oid),
@@ -36,9 +41,9 @@ export const getViewReferenceColumns = async (
           };
         })
         .filter(isDefined);
-      const viewTablePKeys = viewTable.columns.filter((c) => c.is_pkey);
-      const viewTableColumnsUsedPKeys = viewTableColumnsUsed.filter((ff) =>
-        viewTablePKeys.some((p) => p.name === ff.columnName),
+      const primaryKeyColumns = userTablesMap.get(viewTable.oid)?.pkey_columns ?? [];
+      const viewTableColumnsUsedPKeys = viewTableColumnsUsed.filter(({ columnName }) =>
+        primaryKeyColumns.includes(columnName),
       );
 
       const addReferences = (referenceCols: typeof viewTableColumnsUsedPKeys) => {
@@ -63,7 +68,10 @@ export const getViewReferenceColumns = async (
         });
       };
       const canTransferPKeys =
-        viewTablePKeys.length && viewTableColumnsUsedPKeys.length === viewTablePKeys.length;
+        primaryKeyColumns.length &&
+        primaryKeyColumns.every((name) =>
+          viewTableColumnsUsedPKeys.some((field) => field.columnName === name),
+        );
       if (canTransferPKeys) {
         addReferences(viewTableColumnsUsedPKeys);
       } else {

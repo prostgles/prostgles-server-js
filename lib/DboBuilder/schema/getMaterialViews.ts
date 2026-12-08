@@ -35,9 +35,7 @@ export const getMaterialViews = (db: DBorTx, schema: ProstglesInitOptions["schem
             THEN LEFT(data_type, -2) END,
         'is_nullable', nullable,
         'is_generated', true,
-        'references', null,
         'has_default', false,
-        'column_default', null,
         'is_updatable', false,
         'privileges', $$ { "SELECT": true } $$::jsonb
       )) as columns

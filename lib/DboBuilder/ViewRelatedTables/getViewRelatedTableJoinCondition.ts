@@ -1,4 +1,3 @@
-import { isDefined } from "prostgles-types";
 import { log } from "../../PubSubManager/PubSubManagerUtils";
 import type { DboBuilder, TableSchema } from "../DboBuilder";
 import type { NewQuery } from "../QueryBuilder/QueryBuilder";
@@ -28,6 +27,7 @@ export const getViewRelatedTableJoinCondition = async ({
   >;
 }) => {
   const db = dboBuilder.db;
+  const { userTablesMap } = await dboBuilder.cacheDBTypes();
   const res = await Promise.all(
     Array.from(viewTables.entries()).map(async ([tableID, { table, columns }]) => {
       /** Exclude non comparable data types */
@@ -40,12 +40,15 @@ export const getViewRelatedTableJoinCondition = async ({
           viewColumnName,
         };
       });
-      const primaryKeyColumns = tableColumns.filter((c) => c.is_pkey);
+      const primaryKeyNames = userTablesMap.get(tableID)?.pkey_columns ?? [];
+      const primaryKeyColumns = tableColumns.filter(
+        (c) => c.viewColumnName && primaryKeyNames.includes(c.name),
+      );
       const comparableColumns = tableColumns.filter(
         (c) => c.viewColumnName && !["json", "xml"].includes(c.udt_name),
       );
       const allPkeyColumnsInView =
-        primaryKeyColumns.length && primaryKeyColumns.every((pk) => isDefined(pk.viewColumnName));
+        primaryKeyColumns.length && primaryKeyColumns.length === primaryKeyNames.length;
 
       const joinColumns = allPkeyColumnsInView ? primaryKeyColumns : comparableColumns;
 

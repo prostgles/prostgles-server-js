@@ -16,6 +16,8 @@ import type { DB } from "prostgles-server/dist/Prostgles";
 import type { TableHandler } from "prostgles-server/dist/DboBuilder/TableHandler/TableHandler";
 import { withTableExpression } from "prostgles-server/dist/DboBuilder/QueryBuilder/getQuerySource";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
+import * as runSqlUtils from "prostgles-server/dist/DboBuilder/runSql/runSqlUtils";
+import { getTablesForSchemaPostgresSQL } from "prostgles-server/dist/DboBuilder/schema/getTablesForSchemaPostgresSQL";
 import { NOTIF_CHANNEL, NOTIF_TYPE } from "prostgles-server/dist/PubSubManager/PubSubManagerUtils";
 
 export const testJoins = async (db: DB) => {
@@ -908,7 +910,15 @@ export const testJoins = async (db: DB) => {
     await db.none(`
         CREATE ROLE ${asName(readerRole)};
         CREATE SCHEMA view_reference_test;
-        CREATE TABLE view_reference_test.stations (id int PRIMARY KEY, name text, metadata jsonb);
+        CREATE TABLE view_reference_test.stations (
+          id int, name text, metadata jsonb, PRIMARY KEY (id) INCLUDE (name)
+        );
+        CREATE TABLE view_reference_test.tenant_stations (
+          tenant_id int, id int, name text, PRIMARY KEY (tenant_id, id)
+        );
+        INSERT INTO view_reference_test.tenant_stations VALUES (1, 7, 'Origin'), (2, 7, 'Destination');
+        CREATE VIEW view_reference_test.tenant_station_labels AS
+          SELECT id, name FROM view_reference_test.tenant_stations;
         CREATE TABLE view_reference_test.hidden (id int PRIMARY KEY);
         INSERT INTO view_reference_test.hidden VALUES (3);
         CREATE VIEW view_reference_test.a_restricted_view AS
@@ -930,6 +940,8 @@ export const testJoins = async (db: DB) => {
         GRANT SELECT ON ALL TABLES IN SCHEMA view_reference_test TO ${asName(readerRole)};
         GRANT REFERENCES ON view_reference_test.stations TO ${asName(readerRole)};
         REVOKE SELECT ON view_reference_test.hidden FROM ${asName(readerRole)};
+        REVOKE SELECT ON view_reference_test.tenant_stations FROM ${asName(readerRole)};
+        GRANT SELECT (id, name) ON view_reference_test.tenant_stations TO ${asName(readerRole)};
       `);
     const instance = await prostgles({
       dbConnection: {
@@ -942,8 +954,18 @@ export const testJoins = async (db: DB) => {
       onReady: () => {},
     });
     try {
+      const catalogReads = context.mock.method(runSqlUtils, "getDbTypes");
+      await getTablesForSchemaPostgresSQL({ db }, { schemaFilter: { view_reference_test: 1 } });
+      assert.equal(catalogReads.mock.callCount(), 1, "view probes share one catalog lookup");
       /* Selecting the view works even though probing its underlying table is forbidden. */
       assert.deepEqual(await instance.db.a_restricted_view!.find!(), [{ id: 3 }]);
+      await context.test("a partial primary key uses all comparable view columns", async () => {
+        const rows = await instance.db.tenant_station_labels!.find!(
+          { name: "Origin" },
+          { select: { station: { $leftJoin: "tenant_stations", select: { name: 1 } } } },
+        );
+        assert.deepEqual(rows, [{ station: [{ name: "Origin" }] }]);
+      });
       for (const { viewName, referenceColumn } of [
         { viewName: "station_labels", referenceColumn: "id" },
         { viewName: "station_metadata", referenceColumn: "name" },

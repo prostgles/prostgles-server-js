@@ -1,11 +1,10 @@
 import { asName, tryCatchV2 } from "prostgles-types";
-import { omitKeys } from "prostgles-types/dist/util";
 import type { DBorTx } from "../../Prostgles";
 import type { ProstglesInitOptions } from "../../ProstglesTypes";
-import { clone } from "../../utils/utils";
 import { executeSqlWithRollback } from "../../TableConfig/getFutureTableSchema";
 import type { TableSchema, TableSchemaColumn } from "../DboBuilderTypes";
 import { getFkeys } from "../getFkeys";
+import { getDbTypes } from "../runSql/runSqlUtils";
 import { getMaterialViews } from "./getMaterialViews";
 import { getViewReferenceColumns } from "./getViewReferenceColumns";
 
@@ -48,35 +47,20 @@ export async function getTablesForSchemaPostgresSQL(
 
     const uniqueColsReq = await tryCatchV2(() => {
       return t.any<{
-        table_name: string;
-        table_schema: string;
-        index_name: string;
+        table_oid: number;
         column_names: string[];
       }>(`
-        select
-            t.relname as table_name,
-            (SELECT pnm.nspname FROM pg_catalog.pg_namespace pnm WHERE pnm.oid =  i.relnamespace) as table_schema,
-            i.relname as index_name,
-            array_agg(a.attname)::_TEXT as column_names
-        from
-            pg_class t,
-            pg_class i,
-            pg_index ix,
-            pg_attribute a
-        where
-            t.oid = ix.indrelid
-            and i.oid = ix.indexrelid
-            and a.attrelid = t.oid
-            and a.attnum = ANY(ix.indkey)
-            and t.relkind = 'r'
-            and ix.indisunique
-            and ix.indisvalid
-            and ix.indpred IS NULL
-            and ix.indexprs IS NULL
-        group by 1,2,3
-        order by
-            t.relname,
-            i.relname;
+        SELECT ix.indrelid AS table_oid, array_agg(a.attname ORDER BY k.ordinality)::text[] AS column_names
+        FROM pg_index ix
+        JOIN pg_class t ON t.oid = ix.indrelid
+        JOIN pg_class i ON i.oid = ix.indexrelid
+        CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY k(attnum, ordinality)
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+        /* indclass has one entry per key column on PostgreSQL 10 and later. */
+        WHERE t.relkind IN ('r', 'p') AND k.ordinality <= cardinality(ix.indclass)
+          AND ix.indisunique AND ix.indisvalid AND ix.indpred IS NULL AND ix.indexprs IS NULL
+        GROUP BY ix.indrelid, i.relname
+        ORDER BY ix.indrelid, i.relname
       `);
     });
 
@@ -99,13 +83,16 @@ export async function getTablesForSchemaPostgresSQL(
               ccc.udt_name, 
               ccc.element_type,
               ccc.element_udt_name,
-              ccc.is_pkey, 
+              EXISTS (
+                SELECT 1 FROM pg_catalog.pg_constraint pkey
+                WHERE pkey.conrelid = ccc.table_oid AND pkey.contype = 'p'
+                  AND ccc.ordinal_position = ANY(pkey.conkey)
+              ) AS is_pkey,
               col_description(table_oid, ordinal_position) as comment,
               ccc.ordinal_position, 
               ccc.is_nullable = 'YES' as is_nullable,
               ccc.is_updatable,
               ccc.is_generated,
-              null as references,
               ccc.has_default,
               ccc.character_maximum_length, 
               ccc.numeric_precision, 
@@ -118,7 +105,6 @@ export async function getTablesForSchemaPostgresSQL(
             , e.udt_name as element_udt_name
             , format('%I.%I', c.table_schema, c.table_name)::regclass::oid as table_oid
             --, fc.references
-            , c.is_identity = 'YES' OR has_pkey IS TRUE as is_pkey
             , c.ordinal_position
             , COALESCE(c.column_default IS NOT NULL OR c.identity_generation = 'ALWAYS', false) as has_default
             , c.column_default
@@ -136,18 +122,6 @@ export async function getTablesForSchemaPostgresSQL(
                 = (e.object_catalog, e.object_schema, e.object_name, e.object_type, e.collection_type_identifier)
             )
             LEFT JOIN (
-              SELECT DISTINCT tc.table_schema, tc.table_name, kcu.column_name, true as has_pkey
-                FROM information_schema.table_constraints as tc 
-                JOIN information_schema.key_column_usage AS kcu 
-                  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema  
-                WHERE tc.constraint_type IN ('PRIMARY KEY') 
-                AND tc.table_schema ${sql}
-              ) pkeys
-              ON  
-                pkeys.table_schema = c.table_schema 
-                AND pkeys.table_name = c.table_name
-                AND pkeys.column_name = c.column_name 
-            LEFT JOIN (
               SELECT table_schema, table_name, column_name
                 , (json_object_agg(privilege_type, true)) as privileges
                 FROM information_schema.column_privileges cpp
@@ -162,7 +136,8 @@ export async function getTablesForSchemaPostgresSQL(
         { schemaNames },
       );
 
-      const columns = columnsWithNullProps.map((col) => {
+      const columnsByTableOid: Record<number, TableSchemaColumn[]> = {};
+      for (const { table_oid, ...col } of columnsWithNullProps) {
         (["character_maximum_length", "numeric_precision", "numeric_scale"] as const).forEach(
           (key) => {
             if (col[key] === null || col[key] === undefined) {
@@ -170,12 +145,13 @@ export async function getTablesForSchemaPostgresSQL(
             }
           },
         );
-        return col;
-      });
-      return { columns };
+        columnsByTableOid[table_oid] ??= [];
+        columnsByTableOid[table_oid].push(col);
+      }
+      return columnsByTableOid;
     });
-    const columnData = getTVColumns.data;
-    if (!columnData) {
+    const columnsByTableOid = getTVColumns.data;
+    if (!columnsByTableOid) {
       throw getTVColumns.error ?? "No columns";
     }
 
@@ -230,9 +206,7 @@ export async function getTablesForSchemaPostgresSQL(
       const tablesAndViews = (
         await t.any<Omit<TableSchema, "columns" | "parent_tables">>(query, { schemaNames })
       ).map((table) => {
-        const columns = clone(columnData.columns)
-          .filter((c) => c.table_oid === table.oid)
-          .map((c) => omitKeys(c, ["table_oid"]));
+        const columns = columnsByTableOid[table.oid] ?? [];
 
         const parent_tables =
           getViewParentTables.data?.parent_tables.find((vr) => vr.oid === table.oid)?.table_names ??
@@ -268,6 +242,9 @@ export async function getTablesForSchemaPostgresSQL(
     const tableSchemaList = getTablesAndViews.data.tablesAndViews
       .concat(getMaterialViewsReq.data.materialViews)
       .map((table) => ({ ...table, name: table.escaped_identifier }));
+    let viewDbTypes: Awaited<ReturnType<typeof getDbTypes>> | undefined;
+    const getViewDbTypes: typeof getDbTypes = async (transaction) =>
+      (viewDbTypes ??= await getDbTypes(transaction));
     /* Each view probe must finish its savepoint before the next one begins. */
     for (const table of tableSchemaList) {
       /** This is used to prevent bug of table schema not sent */
@@ -291,20 +268,22 @@ export async function getTablesForSchemaPostgresSQL(
       });
 
       /** Get view reference cols (based on parent table) */
-      const viewReferenceColumns = await getViewReferenceColumns(table, tableSchemaList, t);
+      const viewReferenceColumns = await getViewReferenceColumns(
+        table,
+        tableSchemaList,
+        t,
+        getViewDbTypes,
+      );
 
       table.columns = table.columns.map((col) => {
-        if (col.has_default) {
-          /** Hide pkey default value */
-          /* eslint-disable-next-line @typescript-eslint/no-unsafe-assignment */
-          col.column_default =
-            (
-              col.udt_name !== "uuid" &&
-              !col.is_pkey &&
-              !`${col.column_default}`.startsWith("nextval(")
-            ) ?
-              col.column_default
-            : null;
+        if (!col.has_default) {
+          delete col.column_default;
+        } else if (
+          col.is_pkey ||
+          col.udt_name === "uuid" ||
+          `${col.column_default}`.startsWith("nextval(")
+        ) {
+          col.column_default = null;
         }
 
         const viewFCol = viewReferenceColumns?.find((fc) => fc.name === col.name);
@@ -317,7 +296,7 @@ export async function getTablesForSchemaPostgresSQL(
       table.isHyperTable = getHyperTablesReq.data?.hyperTables?.includes(table.name);
 
       table.uniqueColumnGroups = uniqueColsReq.data
-        ?.filter((r) => r.table_name === table.name && r.table_schema === table.schema)
+        ?.filter((r) => r.table_oid === table.oid)
         .map((r) => r.column_names);
     }
 
