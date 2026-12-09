@@ -14,10 +14,14 @@ export const getJobTableName = (jobs: Prostgles["opts"]["jobs"]) =>
   jobs?.tableName ?? "prostgles_jobs";
 
 export const validateJobDefinitions = async (prostgles: Prostgles, tables: TableSchema[]) => {
-  for (const [name, job] of Object.entries(prostgles.opts.jobs?.definitions ?? {})) {
+  const definitions = prostgles.opts.jobs?.definitions ?? {};
+  validateAfterJobs(definitions);
+  for (const [name, job] of Object.entries(definitions)) {
     const { trigger, retry } = job;
+    const NULL_CHAR_PG_WILL_REJECT = "\0";
     if (
       !name ||
+      name.includes(NULL_CHAR_PG_WILL_REJECT) ||
       typeof job.run !== "function" ||
       (job.runAs !== undefined && !["system", "user"].includes(job.runAs)) ||
       (job.onConflict !== undefined && !["queue", "replace", "skip"].includes(job.onConflict)) ||
@@ -74,4 +78,27 @@ export const validateJobDefinitions = async (prostgles: Prostgles, tables: Table
     }
     await getJobParams(prostgles, job.params, {});
   }
+};
+
+const validateAfterJobs = (definitions: NonNullable<Prostgles["opts"]["jobs"]>["definitions"]) => {
+  const checked = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (name: string) => {
+    const trigger = definitions[name]?.trigger;
+    if (trigger?.type !== "row" || !trigger.afterJobs?.length || checked.has(name)) return;
+    if (visiting.has(name)) throw new Error(`afterJobs cycle at job ${name}`);
+    visiting.add(name);
+    for (const parentName of trigger.afterJobs) {
+      const parent = definitions[parentName]?.trigger;
+      if (parent?.type !== "row" || parent.table !== trigger.table) {
+        throw new Error(
+          `Job ${name}: afterJobs requires a row job on ${trigger.table}, got ${parentName}`,
+        );
+      }
+      visit(parentName);
+    }
+    visiting.delete(name);
+    checked.add(name);
+  };
+  Object.keys(definitions).forEach(visit);
 };

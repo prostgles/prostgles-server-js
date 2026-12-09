@@ -191,6 +191,18 @@ export const runJob = async (
       !failure ? "succeeded"
       : retry ? "pending"
       : "failed";
+    const childJobs =
+      status === "succeeded" && job.target_table ?
+        Object.entries(prostgles.opts.jobs?.definitions ?? {}).flatMap(([name, { trigger }]) =>
+          (
+            trigger.type === "row" &&
+            trigger.table === job.target_table &&
+            trigger.afterJobs?.includes(job.job_name)
+          ) ?
+            [name]
+          : [],
+        )
+      : [];
     await db.none(
       `
     UPDATE ${tableSQL} 
@@ -198,14 +210,21 @@ export const runJob = async (
       status = CASE WHEN cancel_requested THEN 'cancelled' ELSE \${status} END,
       error = \${error:json}, 
       output = CASE WHEN NOT cancel_requested AND \${status} = 'succeeded' THEN \${output:json}::jsonb END,
+      child_jobs = CASE WHEN NOT cancel_requested THEN \${childJobs}::text[] END,
       lease_token = NULL, 
       locked_until = NULL,
       run_at = clock_timestamp() + \${delayMs} * interval '1 millisecond',
       started_at = CASE WHEN cancel_requested OR \${status} <> 'pending' THEN started_at END,
       finished_at = CASE WHEN cancel_requested OR \${status} <> 'pending' THEN clock_timestamp() END
-    WHERE ${owned}
-  `,
-      { ...claim, status, output, error: failure ? jobError(failure.error) : null, delayMs },
+    WHERE ${owned}`,
+      {
+        ...claim,
+        status,
+        output,
+        error: failure ? jobError(failure.error) : null,
+        delayMs,
+        childJobs: childJobs.length ? childJobs : null,
+      },
     );
   };
   try {

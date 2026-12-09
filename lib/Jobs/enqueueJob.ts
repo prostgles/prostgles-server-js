@@ -2,7 +2,7 @@ import { stableStringify } from "prostgles-types";
 import { randomUUID } from "node:crypto";
 import type { Prostgles } from "../Prostgles";
 import { getJobDefinition } from "./getJobDefinition";
-import type { JobRecord, JobTransaction } from "./JobTypes";
+import type { JobInsertRecord, JobRecord, JobTransaction, RuntimeJobDefinition } from "./JobTypes";
 import { getJobTableHandler } from "./getJobTableHandler";
 import { getJobParams } from "./getJobParams";
 
@@ -17,6 +17,7 @@ export const enqueueJob = async (
     userId?: string;
     params?: Record<string, unknown>;
     reason?: "trigger" | "rerun";
+    isAfterJobsLink?: true;
     /** Cron slot timestamp for deduplication; omitted for row-triggered jobs and manual reruns. */
     occurrence?: Date;
   } = {},
@@ -52,6 +53,8 @@ export const enqueueJob = async (
       targetRowFilter,
       { [jobIdColumn]: jobId },
       { returning: "*", multi: false },
+      undefined,
+      options.isAfterJobsLink ? { skipJobTriggers: true } : undefined,
     );
     return { jobId, targetRow: targetRow || undefined };
   };
@@ -64,7 +67,9 @@ export const enqueueJob = async (
       job_name: name,
       occurrence: options.occurrence.toISOString(),
     });
-    if (existing) return { jobId: existing.id, targetRow: undefined };
+    if (existing) {
+      return { jobId: existing.id, targetRow: undefined };
+    }
   }
   const active = await jobs.findOne(
     {
@@ -97,20 +102,32 @@ export const enqueueJob = async (
       { jobName: name, targetTable: table, targetRowPkey },
     );
   }
-  const jobId = options.jobId ?? randomUUID();
+  const job = getNewJob(name, definition, targetRowPkey, options.userId, options.jobId);
   await jobs.insert({
-    id: jobId,
-    job_name: name,
-    target_table: table,
-    target_row_pkey: targetRowPkey,
+    ...job,
     params,
-    user_id: options.userId ?? null,
     occurrence: options.occurrence?.toISOString() ?? null,
     reason: options.reason ?? "trigger",
-    max_attempts: definition.retry?.maxAttempts ?? 1,
-    max_stalled_count: definition.retry?.maxStalledCount ?? 3,
-    delay_ms: definition.retry?.delayMs ?? 1000,
-    backoff: definition.retry?.backoff ?? "fixed",
   });
-  return setJobId(jobId);
+  return setJobId(job.id);
 };
+
+export const getNewJob = (
+  name: string,
+  { trigger, retry }: RuntimeJobDefinition,
+  targetRowPkey: JobRecord["target_row_pkey"],
+  userId: string | undefined,
+  id: string = randomUUID(),
+) =>
+  ({
+    id,
+    job_name: name,
+    target_table: trigger.type === "row" ? trigger.table : null,
+    target_row_pkey: targetRowPkey,
+    params: {},
+    user_id: userId ?? null,
+    max_attempts: retry?.maxAttempts ?? 1,
+    max_stalled_count: retry?.maxStalledCount ?? 3,
+    delay_ms: retry?.delayMs ?? 1000,
+    backoff: retry?.backoff ?? "fixed",
+  }) satisfies JobInsertRecord;

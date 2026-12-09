@@ -10,6 +10,7 @@ import { getJobTableName, validateJobDefinitions } from "./getJobDefinition";
 import { validateJobControlBindings } from "./getJobControlBinding";
 import { getJobRetention, type JobRetentionPolicy } from "./getJobRetention";
 import { pruneJobs } from "./pruneJobs";
+import { startPendingJobs } from "./startPendingJobs";
 
 export class JobManager {
   constructor(private readonly prostgles: Prostgles) {
@@ -28,6 +29,7 @@ export class JobManager {
   private ticking?: Promise<void>;
   private readonly running = new Map<AbortController, Promise<void>>();
   private readonly schedules = new Map<string, string>();
+  private pendingChildOffset = 0;
   private retention: JobRetentionPolicy[] = [];
   private nextRetentionCleanup = 0;
 
@@ -55,6 +57,7 @@ export class JobManager {
     await this.ticking;
     await Promise.all(this.running.values());
     this.schedules.clear();
+    this.pendingChildOffset = 0;
     this.nextRetentionCleanup = 0;
   };
 
@@ -74,6 +77,11 @@ export class JobManager {
     const { prostgles } = this;
     if (!prostgles.loaded || !prostgles.opts.jobs || this.stopped) return;
     await enqueueSchedules(prostgles, this.schedules);
+    this.pendingChildOffset = await startPendingJobs(
+      prostgles,
+      this.pendingChildOffset,
+      () => this.stopped || prostgles.destroyed,
+    );
     for (const [name, definition] of Object.entries(prostgles.opts.jobs.definitions)) {
       for (let index = 0; index < (definition.concurrency ?? 1); index++) {
         // stop() can run while a preceding claim is pending.

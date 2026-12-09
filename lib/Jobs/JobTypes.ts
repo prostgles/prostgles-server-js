@@ -44,8 +44,15 @@ export type ParamsOutput<P extends ParamsSchema> = {
 export type RowTrigger<S, T extends JobTableName<S>> = {
   type: "row";
   table: T;
-  /** Use an empty array for rows whose jobs are started only through the jobs API. */
+  /** Row mutations that start this job. Use an empty array to disable mutation triggers. */
   on: ("insert" | "update")[];
+  /** When any listed row job on this table succeeds, durably request a start for its primary key.
+   * Each worker checks `when` against the current row when it attempts the start.
+   * Writing the child's jobIdColumn runs table hooks and skips automatic job triggers.
+   * Enqueue errors are recorded on the child when possible. Siblings proceed independently.
+   * Manual starts do not require a previous run of a listed job.
+   */
+  afterJobs?: readonly string[];
   /** On updates, at least one of these columns must actually change. */
   columns?: (keyof JobRow<S, T> & string)[];
   /** Existing column receiving the job ID atomically, including reruns, through normal table hooks. */

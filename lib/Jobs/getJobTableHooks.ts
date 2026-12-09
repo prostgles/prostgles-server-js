@@ -1,5 +1,6 @@
 import { pickKeys, type AnyObject } from "prostgles-types";
 import type { TableHandlers } from "../DboBuilder/DboBuilder";
+import { getJobHook } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import type { AfterEachTsTrigger } from "../PublishParser/publishTypesAndUtils";
 import type { TableHooks } from "../TableHooks/TableHooks";
@@ -20,15 +21,19 @@ export const getJobTableHooks = (
   for (const [name, { trigger }] of definitions) {
     if (trigger.type !== "row" || !trigger.on.length) continue;
     const hook = {
-      hookKey: `job:${name}`,
+      ...getJobHook(name),
       commands: Object.fromEntries(trigger.on.map((command) => [command, 1 as const])),
       changedFields: trigger.columns,
-      preventRecursion: true,
       validate: async ({ row, dbx, localParams }) => {
+        if (localParams?.skipJobTriggers) return;
         const table = dbx[trigger.table];
-        if (!table) throw new Error(`Job source table not found: ${trigger.table}`);
+        if (!table) {
+          throw new Error(`Job source table not found: ${trigger.table}`);
+        }
         const transaction = table.getTransaction(localParams);
-        if (!transaction) throw new Error("Job hooks require a transaction");
+        if (!transaction) {
+          throw new Error("Job hooks require a transaction");
+        }
         const primaryKeyNames = getJobPrimaryKeyNames(table);
         const targetRowPkey = pickKeys(row, primaryKeyNames) as JobRecord["target_row_pkey"];
         if (!(await matchesJobTriggerCondition(table, targetRowPkey, trigger.when))) {

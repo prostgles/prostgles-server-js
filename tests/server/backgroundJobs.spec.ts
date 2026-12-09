@@ -4,6 +4,7 @@ import { checkGeneratedTypes } from "./checkGeneratedTypes";
 import { test } from "node:test";
 import pgPromise from "pg-promise";
 import {
+  fromEntries,
   isObject,
   isFunctionInputUnion,
   ROW_ACTIONS_COLUMN,
@@ -36,6 +37,9 @@ import type {
 } from "prostgles-server/dist/DBSchemaBuilder/DBSchemaBuilder";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import { parseCronSchedule } from "prostgles-server/dist/Jobs/cronSchedule";
+import { claimJob } from "prostgles-server/dist/Jobs/claimJob";
+import { runJob } from "prostgles-server/dist/Jobs/runJob";
+import { pendingChildBatchSize } from "prostgles-server/dist/Jobs/startPendingJobs";
 import type { TableHandler } from "prostgles-server/dist/DboBuilder/TableHandler/TableHandler";
 import { createServerSideRequest } from "prostgles-server/dist/Auth/utils/serverSideRequest";
 import type { AuthClientRequest } from "prostgles-server/dist/Auth/AuthTypes";
@@ -193,7 +197,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       jobs: { tableName: queueName, definitions },
       tableConfig: {
         users,
-        [queueName]: { columns: { custom_note: "TEXT", output: "JSONB" } },
+        [queueName]: { columns: { child_name: "TEXT", output: "JSONB" } },
       },
       joins: [{ tables: [queueName, table], on: [{ user_id: "owner" }] }],
       auth,
@@ -546,6 +550,25 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await prgl.refreshDBO();
           assert.equal(contextsCreated, 2);
           const definition = prgl.opts.jobs!.definitions.process!;
+          const trigger = definition.trigger;
+          assert(trigger.type === "row");
+          const configuredJobs = prgl.opts.jobs!.definitions;
+          configuredJobs.otherTable = {
+            trigger: { type: "row", table: "job_validation_setup", on: [] },
+            run: () => Promise.resolve(),
+          };
+          configuredJobs.manual = {
+            trigger: { type: "manual" },
+            retention: "forever",
+            run: () => Promise.resolve(),
+          };
+          for (const parentName of ["missing", "otherTable", "manual", "process"]) {
+            trigger.afterJobs = [parentName];
+            await assert.rejects(prgl.refreshDBO(), /afterJobs/);
+          }
+          delete trigger.afterJobs;
+          delete configuredJobs.otherTable;
+          delete configuredJobs.manual;
           for (const maxStalledCount of [-1, 1.5, NaN, Infinity, 2_147_483_648]) {
             definition.retry = { maxAttempts: 1, maxStalledCount };
             await assert.rejects(prgl.refreshDBO(), /Invalid job definition: process/);
@@ -1789,19 +1812,19 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 max_attempts: 1,
                 delay_ms: 0,
                 backoff: "fixed",
-                custom_note: "Queued manually",
+                child_name: "Queued manually",
               },
               { returning: "*" },
             );
             assert.deepEqual(row.params, { $to_timestamp: [123] });
-            assert.equal(row.custom_note, "Queued manually");
+            assert.equal(row.child_name, "Queued manually");
             assert(enqueued.has(id), "The queue insert must run normal table hooks");
             const updated = await jobs.update(
               { id },
-              { cancel_requested: true, custom_note: null },
+              { cancel_requested: true, child_name: null },
               { returning: "*", multi: false },
             );
-            assert.equal(updated?.custom_note, null);
+            assert.equal(updated?.child_name, null);
             await eventually(() => released.has(id));
             await assert.rejects(jobs.update({ id }, { status: "running" }));
             await assert.rejects(
@@ -2093,9 +2116,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal(cancelled!.attempts, 1);
             assert.equal(cancelled!.stalled_count, 0);
             if (restart === 1) {
-              /* Recreate the queue schema from before stall and attempt time tracking. */
+              /* Upgrade existing queue rows that predate these worker state columns. */
               await db.none(
-                `ALTER TABLE ${queue} DROP COLUMN stalled_count, DROP COLUMN max_stalled_count, DROP COLUMN started_at`,
+                `ALTER TABLE ${queue} DROP COLUMN stalled_count, DROP COLUMN max_stalled_count,
+                   DROP COLUMN started_at, DROP COLUMN child_jobs`,
               );
             }
             instance = await prostgles<JobTestSchema>(options);
@@ -2103,6 +2127,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const recovered = (await instance.jobs.get(job.id))!;
             assert.equal(recovered.status, "running");
             assert(recovered.started_at);
+            assert.equal(recovered.child_jobs, null);
             assert.equal(recovered.attempts, 1);
             assert.equal(recovered.stalled_count, 0);
             assert.equal(recovered.max_stalled_count, restart === 1 ? 3 : 0);
@@ -2739,6 +2764,294 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test(
+        "afterJobs starts eligible children on the same row after either parent succeeds",
+        async () => {
+          const rowTrigger = { type: "row", table, on: [] } satisfies RowTrigger<
+            JobTestSchema,
+            typeof table
+          >;
+          const previousRetry = definitions.process!.retry;
+          definitions.process!.retry = { maxAttempts: 2, delayMs: 0 };
+          definitions.alternate = defineJob({ trigger: rowTrigger, run: () => Promise.resolve() });
+          definitions.child = defineJob({
+            trigger: { ...rowTrigger, afterJobs: ["process", "alternate"], when: { revision: 2 } },
+            run: ({ row }) => Promise.resolve(row.id),
+          });
+          const children = () => records("job_name = 'child'");
+          try {
+            await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
+            const eligible = await insert({ revision: 2, mode: "retry" });
+            const excluded = await insert({ revision: 3 });
+            const failed = await insert({ revision: 2, mode: "permanent" });
+            const cancelled = await insert({ revision: 2, mode: "block" });
+            await status(cancelled.job.id, "running");
+            await instance!.jobs.cancel(cancelled.job.id);
+            await status(cancelled.job.id, "cancelled");
+            await status(failed.job.id, "failed");
+            await status(excluded.job.id, "succeeded");
+            await status(eligible.job.id, "succeeded");
+            await eventually(async () => (await children()).length === 1);
+            const [firstChild] = await children();
+            assert(firstChild);
+            assert.deepEqual(firstChild.target_row_pkey, { id: eligible.row.id });
+            await status(firstChild.id, "succeeded");
+            const row = { id: eligible.row.id };
+            const alternate = await instance!.jobs.start("alternate", {}, { row, userId: "alice" });
+            await status(alternate.jobId, "succeeded");
+            await eventually(async () => (await children()).length === 2);
+            const automatic = await children();
+            assert.equal(automatic.length, 2);
+            assert(automatic.every((child) => child.target_row_pkey.id === row.id));
+            assert(automatic.some((child) => child.user_id === "alice"));
+
+            /* Fill a poll batch on one locked row while two workers deliver jobs on another row. */
+            const sibling = defineJob({
+              trigger: { ...rowTrigger, afterJobs: ["process"], when: { enabled: false } },
+              run: async () => {},
+            });
+            const siblings = Array.from(
+              { length: pendingChildBatchSize },
+              (_, index) => [`sibling${index}`, sibling] as const,
+            );
+            const jobs = {
+              tableName: queueName,
+              definitions: { ...definitions, ...fromEntries(siblings) },
+            } satisfies JobsOptions<JobTestSchema>;
+            await instance!.update({ jobs }, true);
+            other = await prostgles<JobTestSchema>({ ...options, jobs });
+            const locked = await insert({ mode: "block", revision: 2 });
+            const manualTarget = await insert({ enabled: false, revision: 2 });
+            await eventually(() => blocked.has(locked.job.id));
+            await db.tx(async (gate) => {
+              await gate.one(`SELECT id FROM ${table} WHERE id = $1 FOR UPDATE`, [locked.row.id]);
+              released.add(locked.job.id);
+              await status(locked.job.id, "succeeded");
+              const target = { row: { id: manualTarget.row.id } };
+              const manual = await instance!.jobs.start("child", {}, target);
+              assert.equal((await status(manual.jobId, "succeeded")).output, manualTarget.row.id);
+              const laterParent = await instance!.jobs.start("alternate", {}, target);
+              await status(laterParent.jobId, "succeeded");
+              await eventually(
+                async () => (await instance!.jobs.get(laterParent.jobId))?.child_jobs === null,
+              );
+              const pending = (await instance!.jobs.get(locked.job.id))?.child_jobs;
+              assert.equal(pending?.length, siblings.length + 1);
+              const manualTargetChildren = (await children()).filter(
+                (job) => job.target_row_pkey.id === manualTarget.row.id,
+              );
+              assert.equal(manualTargetChildren.length, 2);
+            });
+            await eventually(
+              async () => (await instance!.jobs.get(locked.job.id))?.child_jobs === null,
+            );
+            const [child, ...duplicates] = (await children()).filter(
+              (job) => job.target_row_pkey.id === locked.row.id,
+            );
+            assert(child);
+            assert.equal(duplicates.length, 0);
+            assert.equal((await status(child.id, "succeeded")).output, locked.row.id);
+          } finally {
+            await other?.destroy();
+            other = undefined;
+            definitions.process!.retry = previousRetry;
+            delete definitions.child;
+            delete definitions.alternate;
+            await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
+          }
+        },
+      );
+      await t.test("afterJobs links preserve mutation triggers on another row", async () => {
+        const { row: source } = await insert({ enabled: false });
+        const { row: related } = await insert({ enabled: false });
+        const parent = defineJob({ trigger: { type: "row", table, on: [] }, run: async () => {} });
+        const linked = defineJob({
+          trigger: {
+            type: "row",
+            table,
+            afterJobs: ["parent"],
+            jobIdColumn: "job_id",
+            on: ["update"],
+            columns: ["revision"],
+          },
+          run: ({ row }) => Promise.resolve(row.id),
+        });
+        try {
+          await instance!.update(
+            {
+              jobs: { tableName: queueName, definitions: { ...definitions, parent, linked } },
+              tableHooks: {
+                ...options.tableHooks,
+                [table]: {
+                  afterEach: [
+                    {
+                      commands: { update: 1 },
+                      changedFields: ["job_id"],
+                      validate: async ({ row, dbx }) => {
+                        if (row.id === source.id)
+                          await dbx.records.update({ id: related.id }, { revision: 2 });
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+            true,
+          );
+          const { jobId } = await instance!.jobs.start("parent", {}, { row: { id: source.id } });
+          await status(jobId, "succeeded");
+          await eventually(
+            async () => !!(await instance!.db.records.findOne({ id: related.id }))?.job_id,
+          );
+          const relatedRow = await instance!.db.records.findOne({ id: related.id });
+          assert(relatedRow?.job_id);
+          assert.equal((await status(relatedRow.job_id, "succeeded")).output, related.id);
+        } finally {
+          await instance!.update({ jobs: options.jobs, tableHooks: options.tableHooks }, true);
+        }
+      });
+      await t.test(
+        "afterJobs resumes pending starts on a replacement worker and a rejected child leaves siblings running",
+        async () => {
+          const { row } = await insert({ enabled: false });
+          let parentRuns = 0;
+          let interruptLink: (() => Promise<void>) | undefined;
+          const attempts: string[] = [];
+          const childTrigger = {
+            type: "row",
+            table,
+            on: [],
+            afterJobs: ["parent"],
+          } satisfies RowTrigger<JobTestSchema, typeof table>;
+          const jobs = {
+            tableName: queueName,
+            definitions: {
+              ...definitions,
+              parent: defineJob({
+                trigger: { type: "row", table, on: ["update"] },
+                retry: { maxAttempts: 2 },
+                run: () => {
+                  parentRuns++;
+                  return Promise.resolve(row.id);
+                },
+              }),
+              linked: defineJob({
+                trigger: { ...childTrigger, jobIdColumn: "job_id" },
+                run: async () => {},
+              }),
+              rejected: defineJob({ trigger: childTrigger, run: async () => {} }),
+              userOnly: defineJob({ trigger: childTrigger, runAs: "user", run: async () => {} }),
+              eligible: defineJob({
+                trigger: { ...childTrigger, when: { revision: 2 } },
+                run: async () => {},
+              }),
+              excluded: defineJob({
+                trigger: { ...childTrigger, when: { revision: 1 } },
+                run: async () => {},
+              }),
+              observer: defineJob({
+                trigger: { type: "row", table, on: ["update"], columns: ["job_id"] },
+                run: async () => {},
+              }),
+            },
+          };
+          const tableHooks = {
+            ...options.tableHooks,
+            [queueName]: {
+              afterEach: [
+                {
+                  commands: { insert: 1 },
+                  validate: async ({ row, tx, onRollback }) => {
+                    if (row.job_name === "linked") await interruptLink?.();
+                    if (row.job_name !== "rejected") return;
+                    attempts.push(row.status);
+                    if (row.status === "failed") throw new Error("Reject failure record");
+                    onRollback(() => {
+                      attempts.push("rollback");
+                    });
+                    await tx.none("SELECT 1 / 0");
+                  },
+                },
+              ],
+            },
+          } satisfies NonNullable<typeof options.tableHooks>;
+          try {
+            await instance!.update({ jobs, tableHooks }, true);
+            const worker = (instance!.db[table] as unknown as TableHandler).dboBuilder.prostgles;
+            await worker.jobs.stop();
+            const { jobId } = await instance!.jobs.start("parent", {}, { row: { id: row.id } });
+            /* Run the parent through its normal claim and completion, without a delivery tick. */
+            const claimed = await claimJob(worker, "parent", 1);
+            assert(claimed);
+            await runJob(worker, claimed, new AbortController(), () => false);
+            const parent = await status(jobId, "succeeded");
+            assert.equal(parent.output, row.id);
+            assert.deepEqual(parent.child_jobs?.sort(), [
+              "eligible",
+              "excluded",
+              "linked",
+              "rejected",
+              "userOnly",
+            ]);
+            const rowJobs = () => records("target_row_pkey = ${row:json}", { row: { id: row.id } });
+            assert.equal((await rowJobs()).length, 1);
+            const unrelated = await insert({ enabled: false });
+            let linking = false;
+            interruptLink = async () => {
+              linking = true;
+              await eventually(() => worker.destroyed);
+              worker.checkNotDestroyed();
+            };
+            await db.tx(async (gate) => {
+              await gate.one(`SELECT id FROM ${queue} WHERE id = $1 FOR UPDATE`, [jobId]);
+              worker.jobs.start();
+              const observer = await instance!.jobs.start(
+                "observer",
+                {},
+                { row: { id: unrelated.row.id } },
+              );
+              await status(observer.jobId, "succeeded");
+              assert.equal(linking, false);
+            });
+            await eventually(() => linking);
+            await instance!.destroy();
+            instance = undefined;
+            interruptLink = undefined;
+            const [interrupted] = await records("id = ${jobId}", { jobId });
+            assert.deepEqual(interrupted?.child_jobs?.sort(), parent.child_jobs);
+            await db.none(`UPDATE ${table} SET revision = 2 WHERE id = $1`, [row.id]);
+            instance = await prostgles<JobTestSchema>({ ...options, jobs, tableHooks });
+            await eventually(async () => (await instance!.jobs.get(jobId))?.child_jobs === null);
+            const runs = await rowJobs();
+            assert.deepEqual(runs.map((r) => r.job_name).sort(), [
+              "eligible",
+              "linked",
+              "parent",
+              "userOnly",
+            ]);
+            for (const run of runs) {
+              if (run.job_name === "userOnly") {
+                assert.equal(run.status, "failed");
+                assert.equal(run.attempts, 0);
+                assert.deepEqual(run.finished_at, run.created_at);
+                assert.match(JSON.stringify(run.error), /requires a user/);
+              } else {
+                await status(run.id, "succeeded");
+              }
+              if (run.job_name === "linked") {
+                assert.equal((await instance.db.records.findOne({ id: row.id }))?.job_id, run.id);
+              }
+            }
+            assert.deepEqual(attempts, ["pending", "rollback", "failed"]);
+            assert.equal(parentRuns, 1);
+            assert.equal((await instance.jobs.get(jobId))?.attempts, 1);
+          } finally {
+            if (instance)
+              await instance.update({ jobs: options.jobs, tableHooks: options.tableHooks }, true);
+            else instance = await prostgles<JobTestSchema>(options);
+          }
+        },
+      );
+      await t.test(
         "manual row starts validate and link rows atomically without automatic triggers",
         async () => {
           const trigger = definitions.process!.trigger;
@@ -2960,8 +3273,8 @@ type JobTestRow = {
 type JobTestSchema = {
   records: { columns: JobTestRow; insertColumns: Partial<JobTestRow> };
   [queue: `queue_${string}`]: {
-    columns: JobRecord & { custom_note: string | null };
-    insertColumns: JobInsertRecord & { custom_note?: string | null };
+    columns: JobRecord & { child_name: string | null };
+    insertColumns: JobInsertRecord & { child_name?: string | null };
   };
 };
 

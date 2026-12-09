@@ -169,6 +169,8 @@ export type LocalParams = {
     clientInfo: AuthResultWithSID | undefined;
   };
   scope?: PermissionScope | undefined;
+  /** Skip automatic job triggers when writing an `afterJobs` child's ID to `jobIdColumn`. */
+  skipJobTriggers?: true;
   func?: () => any;
   testRule?: boolean;
   tableAlias?: string;

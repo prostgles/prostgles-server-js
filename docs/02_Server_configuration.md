@@ -152,7 +152,7 @@
   ```
 - **tableConfig** <span style="color: grey">optional</span> <span style="color: green;">TableConfig</span>
 
-  Define tables through a JSON-schema like object.
+  Define tables and SQL views through a configuration object.
   Allows adding runtime JSONB validation and type safety.
   Should be used with caution because it tends to revert any changes
   made to the database schema through SQL queries

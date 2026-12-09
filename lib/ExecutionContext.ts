@@ -89,6 +89,11 @@ export const runTableHook = <T>(
   );
 };
 
+export const getJobHook = (jobName: string) => ({
+  hookKey: `job:${jobName}`,
+  preventRecursion: true,
+});
+
 /** Record explicit row-job control and suppress its automatic enqueue hook during nested writes. */
 export const runJobControl = <T>(
   table: ViewHandler,
@@ -105,7 +110,7 @@ export const runJobControl = <T>(
     tableName: table.name,
     rowParts: [row],
   };
-  hookKeys.set(invocation, `job:${control.jobName}`);
+  hookKeys.set(invocation, getJobHook(control.jobName).hookKey);
   return prostgles.runWithExecution(
     { ...parent, invocations: [...parent.invocations, invocation] },
     callback,

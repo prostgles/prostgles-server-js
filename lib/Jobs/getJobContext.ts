@@ -9,15 +9,13 @@ export const getJobContext = async (
   definition: RuntimeJobDefinition,
   userId: string | undefined,
 ) => {
-  const request = userId ? createServerSideRequest(prostgles, userId) : undefined;
-  const params =
-    request ? await prostgles.publishParser?.getPublishParams(request, undefined) : undefined;
-  const base = { user: params?.user, context: prostgles.context };
+  const { request, user } = await getJobUser(prostgles, userId);
+  const base = { user, context: prostgles.context };
   if (definition.runAs !== "user") {
     if (!prostgles.dbo) throw new Error("Database handlers are not initialized");
     return { ...base, dbo: prostgles.dbo as DBHandlerServer };
   }
-  if (!request || !params?.user) throw new Error("Job user no longer exists");
+  if (!request) throw new Error("Job user no longer exists");
   const handlers = await getClientHandlers(prostgles, request, undefined);
   return {
     ...base,
@@ -27,4 +25,14 @@ export const getJobContext = async (
       sql: handlers.clientSql,
     } as unknown as DBHandlerServer,
   };
+};
+
+export const getJobUser = async (prostgles: Prostgles, userId: string | undefined) => {
+  if (userId === undefined) return { request: undefined, user: undefined };
+  const request = createServerSideRequest(prostgles, userId);
+  const { publishParser } = prostgles;
+  if (!publishParser) throw new Error("Publish parser is not initialized");
+  const { user } = await publishParser.getPublishParams(request, undefined);
+  if (!user) throw new Error("Job user no longer exists");
+  return { request, user };
 };
