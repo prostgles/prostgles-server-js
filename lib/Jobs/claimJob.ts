@@ -10,7 +10,7 @@ export const claimJob = async (prostgles: Prostgles, name: string, concurrency: 
     await t.one("SELECT pg_advisory_xact_lock(hashtextextended(${advisoryLockKey}, 0))", {
       advisoryLockKey: JSON.stringify([tableSQL, name]),
     });
-    await t.none(
+    const stalledJobs = await t.any<Pick<JobRecord, "status" | "error">>(
       `UPDATE ${tableSQL}
       SET
         status = CASE
@@ -37,9 +37,18 @@ export const claimJob = async (prostgles: Prostgles, name: string, concurrency: 
       WHERE
         job_name = \${jobName}
         AND status = 'running'
-        AND locked_until < clock_timestamp()`,
+        AND locked_until < clock_timestamp()
+      RETURNING status, error`,
       { jobName: name },
     );
+    for (const job of stalledJobs) {
+      if (job.status === "failed") {
+        prostgles.dboBuilder.registerOnCommitCallback(t, () => {
+          /* The next job's lease is already running. Let its heartbeat start immediately. */
+          void prostgles.logExecutionError("job", name, job.error);
+        });
+      }
+    }
     const count = await jobs.count({ job_name: name, status: "running" });
     if (+count >= concurrency) return;
     return t.oneOrNone<Extract<JobRecord, { status: "running" }>>(

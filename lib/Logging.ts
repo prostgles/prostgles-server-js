@@ -9,6 +9,14 @@ type ClientInfo = {
 };
 
 export namespace EventTypes {
+  /** Published function exceptions and final job failures. */
+  export type ExecutionError = {
+    type: "function" | "job";
+    operationName: string;
+    /** Forwarded without redaction. May contain input values or user data. */
+    error: unknown;
+  };
+
   type DebugInfo = {
     duration: number;
     error?: any;
@@ -194,6 +202,7 @@ export namespace EventTypes {
 }
 
 export type EventInfo =
+  | EventTypes.ExecutionError
   | EventTypes.Auth
   | EventTypes.Table
   | EventTypes.Method

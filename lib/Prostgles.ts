@@ -1,6 +1,7 @@
 import { DB_GENERATED_NAMES } from "./DBSchemaBuilder/constants";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ExecutionContext } from "./ExecutionContext";
+import type { EventTypes } from "./Logging";
 import type pgPromise from "pg-promise";
 import { AuthHandler } from "./Auth/AuthHandler";
 import type { SessionUser } from "./Auth/AuthTypes";
@@ -280,6 +281,18 @@ export class Prostgles {
   };
   runWithExecution = <T>(execution: ExecutionContext | undefined, callback: () => T): T =>
     this.executionStorage.run(execution, callback);
+
+  logExecutionError = async (
+    type: EventTypes.ExecutionError["type"],
+    operationName: string,
+    error: unknown,
+  ) => {
+    try {
+      await this.opts.onLog?.({ type, operationName, error });
+    } catch (logError) {
+      console.error("Failed to log execution error", logError);
+    }
+  };
 
   /** Only a root function or job can be addressed by runId from another request. */
   runFunctionExecution = async <T>(execution: ExecutionContext, callback: () => T) => {

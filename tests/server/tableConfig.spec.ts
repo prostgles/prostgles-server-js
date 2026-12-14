@@ -123,12 +123,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
         publish: [{ name: "BackupClientSchema", userTypes: ["user"], publish: "*" }],
         onReady: () => {},
       });
-      try {
-        instance = await prgl.init(() => {}, { type: "init" });
-      } catch (error) {
-        await prgl.dbForSchema?.$pool.end();
-        throw error;
-      }
+      instance = await initTestInstance(prgl);
       return prgl;
     };
     try {
@@ -343,7 +338,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
     } finally {
       await instance?.destroy();
       await db.$pool.end();
-      await parentDb.none(`DROP DATABASE ${asName(database)} WITH (FORCE)`);
+      await parentDb.none(`DROP DATABASE ${asName(database)}`);
     }
   });
 
@@ -400,12 +395,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
           },
           onReady: () => {},
         });
-        instance = await prgl
-          .init(() => {}, { type: "init" })
-          .catch(async (error: unknown) => {
-            await prgl.dbForSchema?.$pool.end();
-            throw error;
-          });
+        instance = await initTestInstance(prgl);
         assert.deepEqual(await db.one("SELECT * FROM windows WHERE id = 1"), defaultRow);
         assert.deepEqual(await db.one("SELECT * FROM windows WHERE id = 2"), {
           id: 2,
@@ -443,7 +433,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
     } finally {
       await instance?.destroy();
       await db.$pool.end();
-      await parentDb.none(`DROP DATABASE ${asName(database)} WITH (FORCE)`);
+      await parentDb.none(`DROP DATABASE ${asName(database)}`);
     }
   });
 
@@ -531,7 +521,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
           },
           onReady: () => {},
         });
-        instance = await prgl.init(() => {}, { type: "init" });
+        instance = await initTestInstance(prgl);
         /* Lookup enrichment backfills existing rows and preserves references and later edits. */
         if (scenario !== "missing versions") {
           assert.deepEqual(await db.any("SELECT * FROM evolving_categories ORDER BY id"), [
@@ -611,4 +601,14 @@ export const testTableConfigValidation = async (parentDb: DB) => {
       await parentDb.none(`DROP DATABASE ${asName(database)}`);
     }
   });
+};
+
+const initTestInstance = async (prgl: Prostgles) => {
+  try {
+    return await prgl.init(() => {}, { type: "init" });
+  } catch (error) {
+    await prgl.adminClient?.end();
+    await prgl.dbForSchema?.$pool.end();
+    throw error;
+  }
 };

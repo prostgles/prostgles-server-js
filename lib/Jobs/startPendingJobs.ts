@@ -112,6 +112,9 @@ export const startPendingJobs = async (
             created_at: failedAt,
             finished_at: failedAt,
           });
+          prostgles.dboBuilder.registerOnCommitCallback(t, () =>
+            prostgles.logExecutionError("job", childJobName, error),
+          );
         });
       } catch (recordError) {
         if (isStopping()) return 0;

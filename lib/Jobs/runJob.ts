@@ -203,7 +203,7 @@ export const runJob = async (
           : [],
         )
       : [];
-    await db.none(
+    const finishedJob = await db.oneOrNone<Pick<JobRecord, "status">>(
       `
     UPDATE ${tableSQL} 
     SET 
@@ -216,7 +216,8 @@ export const runJob = async (
       run_at = clock_timestamp() + \${delayMs} * interval '1 millisecond',
       started_at = CASE WHEN cancel_requested OR \${status} <> 'pending' THEN started_at END,
       finished_at = CASE WHEN cancel_requested OR \${status} <> 'pending' THEN clock_timestamp() END
-    WHERE ${owned}`,
+    WHERE ${owned}
+    RETURNING status`,
       {
         ...claim,
         status,
@@ -226,6 +227,9 @@ export const runJob = async (
         childJobs: childJobs.length ? childJobs : null,
       },
     );
+    if (finishedJob?.status === "failed" && failure) {
+      await prostgles.logExecutionError("job", job.job_name, failure.error);
+    }
   };
   try {
     await finishJob(failure, output);

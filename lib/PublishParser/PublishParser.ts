@@ -152,18 +152,23 @@ export class PublishParser {
           this.prostgles.checkNotDestroyed();
           const parent = createExecutionContext(this.prostgles.getExecution());
           const relatedRecords = getFunctionRelatedRecords(inputFields, args);
-          return this.prostgles.runFunctionExecution(
-            {
-              ...parent,
-              user,
-              clientReq,
-              invocations: [
-                ...parent.invocations,
-                { type: "function", id: randomUUID(), functionName: name, relatedRecords },
-              ],
-            },
-            () => method.run(args, ctx),
-          );
+          return this.prostgles
+            .runFunctionExecution(
+              {
+                ...parent,
+                user,
+                clientReq,
+                invocations: [
+                  ...parent.invocations,
+                  { type: "function", id: randomUUID(), functionName: name, relatedRecords },
+                ],
+              },
+              () => method.run(args, ctx),
+            )
+            .catch(async (error: unknown) => {
+              await this.prostgles.logExecutionError("function", name, error);
+              throw error;
+            });
         };
         allowedFunctionsMap.set(name, { ...method, run: runWithContext });
       }

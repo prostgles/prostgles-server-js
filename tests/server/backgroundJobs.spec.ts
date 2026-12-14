@@ -1,3 +1,4 @@
+import type { EventTypes } from "prostgles-server/dist/Logging";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 import { checkGeneratedTypes } from "./checkGeneratedTypes";
@@ -187,7 +188,15 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       getUser: () => undefined,
       findUser: (filter, dbo) => dbo.users!.findOne!(filter, { select: { id: 1, type: 1 } }),
     } satisfies NonNullable<ProstglesInitOptions["auth"]>;
+    const executionErrors: EventTypes.ExecutionError[] = [];
+    let pendingExecutionLog: Promise<void> | undefined;
     const options: ProstglesInitOptions<JobTestSchema> = {
+      onLog: (event) => {
+        if (event.type === "function" || event.type === "job") {
+          executionErrors.push(event);
+          return pendingExecutionLog;
+        }
+      },
       dbConnection: getConnectionDetails(db) as unknown as ProstglesInitOptions["dbConnection"],
       transactions: true,
       onReady: () => {},
@@ -1144,11 +1153,16 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           { thrown: null, stored: "null" },
           { thrown: undefined, stored: "undefined" },
         ]) {
+          executionErrors.length = 0;
           jobFailure = thrown;
           const { job } = await insert({ mode: "error" });
           const failed = await status(job.id, "failed");
           assert.equal(failed.attempts, 3);
           assert.deepEqual(failed.error, stored);
+          await eventually(() => executionErrors.length > 0);
+          assert.deepEqual(executionErrors, [
+            { type: "job", operationName: "process", error: thrown },
+          ]);
         }
       });
       await t.test(
@@ -1405,7 +1419,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const rejected = await manualRow();
           for (const note of ["reject preparation", "reject job link"]) {
             await db.none("UPDATE records SET note = $1 WHERE id = $2", [note, rejected.id]);
+            executionErrors.length = 0;
             await assert.rejects(control(rejected.id));
+            const [failure] = executionErrors;
+            assert.equal(failure?.type, "function");
+            assert.equal(failure.operationName, "controlRecord");
             assert.equal((await instance!.db.records.findOne({ id: rejected.id }))!.revision, 1);
             assert.equal(
               (
@@ -1924,11 +1942,16 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         other = undefined;
       });
       await t.test(
-        "stall limits persist per job and unblock successors after repeated crashes",
+        "stall limits persist per job and slow failure logging does not block successors",
         async () => {
           const previousRetry = definitions.process!.retry;
+          let finishLogging!: () => void;
+          pendingExecutionLog = new Promise<void>((resolve) => {
+            finishLogging = resolve;
+          });
           try {
             for (const maxStalledCount of [0, 1, undefined]) {
+              executionErrors.length = 0;
               definitions.process!.retry = {
                 maxAttempts: 1,
                 ...(maxStalledCount === undefined ? {} : { maxStalledCount }),
@@ -1977,14 +2000,19 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                   );
                 } else {
                   assert(recovered.finished_at);
+                  await status(successorId, "succeeded");
+                  assert.deepEqual(executionErrors, [
+                    { type: "job", operationName: job.job_name, error: recovered.error },
+                  ]);
                 }
               }
-              await status(successorId, "succeeded");
               assert.equal(seen.filter(({ id }) => id === job.id).length, stallLimit + 1);
               await other.destroy();
               other = undefined;
             }
           } finally {
+            finishLogging();
+            pendingExecutionLog = undefined;
             definitions.process!.retry = previousRetry;
             await other?.destroy();
             other = undefined;
@@ -3019,6 +3047,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const [interrupted] = await records("id = ${jobId}", { jobId });
             assert.deepEqual(interrupted?.child_jobs?.sort(), parent.child_jobs);
             await db.none(`UPDATE ${table} SET revision = 2 WHERE id = $1`, [row.id]);
+            executionErrors.length = 0;
             instance = await prostgles<JobTestSchema>({ ...options, jobs, tableHooks });
             await eventually(async () => (await instance!.jobs.get(jobId))?.child_jobs === null);
             const runs = await rowJobs();
@@ -3034,6 +3063,12 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 assert.equal(run.attempts, 0);
                 assert.deepEqual(run.finished_at, run.created_at);
                 assert.match(JSON.stringify(run.error), /requires a user/);
+                assert.equal(executionErrors.length, 1);
+                const [failure] = executionErrors;
+                assert.equal(failure?.type, "job");
+                assert.equal(failure.operationName, run.job_name);
+                assert(failure.error instanceof Error);
+                assert.deepEqual(run.error, { message: failure.error.message });
               } else {
                 await status(run.id, "succeeded");
               }
