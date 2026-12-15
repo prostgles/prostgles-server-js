@@ -12,11 +12,11 @@
   "license": "ISC",
   "dependencies": {
     "@types/node": "^20.19.43",
-    "prostgles-client": "^4.0.454",
+    "prostgles-client": "^4.0.455",
     "socket.io-client": "^4.8.4"
   },
   "devDependencies": {
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "jsdom": "^26.1.0",
     "react": "^18.3.1",
