@@ -57,6 +57,14 @@ export async function addSync(
       */
       const handlers = ReplicationProtocol.getServerHandlers(channelName, socket, {
         ClientSyncRequest: async (data) => {
+          if (
+            data.state === "syncing-data" &&
+            data.data.length &&
+            !table_rules.insert &&
+            !table_rules.update
+          ) {
+            return { success: false, err: "Sync writes are not allowed for this table" };
+          }
           const err = await this.syncData(newSync, data, "client")
             .then(() => undefined)
             .catch((err) => {

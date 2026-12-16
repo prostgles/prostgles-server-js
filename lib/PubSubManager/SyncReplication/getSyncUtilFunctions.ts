@@ -59,14 +59,16 @@ export const getSyncUtilFunctions = ({
     },
     getServerRowInfo = async (args: SyncBatchParams = {}): Promise<ServerSyncInfo> => {
       const { from_synced, to_synced, offset = 0, limit } = args;
-      const batchFilter = { ...filter };
-
-      if (isDefined(from_synced) || isDefined(to_synced)) {
-        batchFilter[synced_field] = {
-          ...(isDefined(from_synced) ? { $gte: from_synced } : {}),
-          ...(isDefined(to_synced) ? { $lte: to_synced } : {}),
-        };
-      }
+      const batchFilter =
+        isDefined(from_synced) || isDefined(to_synced) ?
+          {
+            ...filter,
+            [synced_field]: {
+              ...(isDefined(from_synced) ? { $gte: from_synced } : {}),
+              ...(isDefined(to_synced) ? { $lte: to_synced } : {}),
+            },
+          }
+        : filter;
 
       const first_rows = (await tableHandler.find(
         batchFilter,
@@ -368,12 +370,8 @@ export const getSyncUtilFunctions = ({
           let server_rows: AnyObject[] | undefined;
 
           if (c_lr) {
-            const _filter: AnyObject = {};
-            sync_fields.map((key) => {
-              _filter[key] = c_lr[key];
-            });
             server_rows = await tableHandler.find(
-              _filter,
+              pickKeys(c_lr, sync_fields),
               { select: sync_fields, limit: 1 },
               undefined,
               table_rules,
@@ -427,7 +425,7 @@ export const getSyncUtilFunctions = ({
       while (canContinue) {
         const clientData = await getClientData(min_synced, offset);
 
-        if (clientData.length) {
+        if (clientData.length && (table_rules.insert || table_rules.update)) {
           const res = await upsertData(clientData, "client");
           inserted += res.inserted;
           updated += res.updated;

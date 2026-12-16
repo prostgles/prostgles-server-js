@@ -17,6 +17,7 @@ export const getSessionUser = <U extends UserLike = UserLike>(
 
   return {
     ...pickKeys(user, sessionFields),
-    ...pickKeys(user, ["id", "type"]),
-  } as UserLike;
+    id: user.id,
+    type: user.type,
+  };
 };

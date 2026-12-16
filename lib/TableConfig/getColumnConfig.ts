@@ -5,9 +5,7 @@ export const getColumnConfig = (
   tableName: string,
   colName: string,
 ): ColumnConfig | undefined => {
-  const tconf = config[tableName];
-  if (tconf && "columns" in tconf) {
-    return tconf.columns?.[colName];
-  }
-  return undefined;
+  const table = Object.hasOwn(config, tableName) ? config[tableName] : undefined;
+  const columns = table && "columns" in table ? table.columns : undefined;
+  return columns && Object.hasOwn(columns, colName) ? columns[colName] : undefined;
 };

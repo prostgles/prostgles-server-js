@@ -5,6 +5,8 @@ import {
   DEFAULT_SYNC_BATCH_SIZE,
   DEFAULT_SYNC_THROTTLE,
 } from "../PubSubManager/PubSubManagerUtils";
+import { createIdentifierMap } from "../utils/utils";
+import { getColumnConfig } from "./getColumnConfig";
 import { initTableConfig } from "./initTableConfig";
 import { runSQLFile } from "./runSQLFile";
 import { syncTableTriggers } from "./syncTableTriggers";
@@ -47,9 +49,9 @@ export class TableConfigurator {
     }
   };
 
-  tableOnMounts: Record<string, { onUnmount: () => void | Promise<void> }> = {};
+  tableOnMounts = createIdentifierMap<{ onUnmount: () => void | Promise<void> }>();
   setTableOnMounts = async () => {
-    this.tableOnMounts = {};
+    this.tableOnMounts = createIdentifierMap();
     for (const [tableName, tableConfig] of Object.entries(this.config)) {
       if ("onMount" in tableConfig && tableConfig.onMount) {
         const cleanup = await tableConfig.onMount({
@@ -63,13 +65,8 @@ export class TableConfigurator {
     }
   };
 
-  getColumnConfig = (tableName: string, colName: string): ColumnConfig | undefined => {
-    const tableConfig = this.config[tableName];
-    if (tableConfig && "columns" in tableConfig) {
-      return tableConfig.columns?.[colName];
-    }
-    return undefined;
-  };
+  getColumnConfig = (tableName: string, colName: string): ColumnConfig | undefined =>
+    getColumnConfig(this.config, tableName, colName);
 
   getTableSyncConfig = (tableName: string) => {
     const syncConfig = this.config[tableName]?.syncConfig;

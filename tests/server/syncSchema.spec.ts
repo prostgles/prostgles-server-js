@@ -16,6 +16,10 @@ import { Server } from "socket.io";
 import { io as createClient } from "socket.io-client";
 import type prostglesClient from "../client/node_modules/prostgles-client";
 
+export const connectClient = createRequire(
+  path.resolve("../client/package.json"),
+)("prostgles-client").default as typeof prostglesClient;
+
 export const testSyncSchema = async (db: DB, dbo: DBHandlerServerInternal) => {
   await test(
     "Sync schema changes refresh existing subscriptions",
@@ -71,9 +75,6 @@ export const testSyncSchema = async (db: DB, dbo: DBHandlerServerInternal) => {
             }
           },
         });
-        const connectClient = createRequire(
-          path.resolve("../client/package.json"),
-        )("prostgles-client").default as typeof prostglesClient;
         socket = createClient(`http://127.0.0.1:${address.port}`, {
           autoConnect: false,
           transports: ["websocket"],
@@ -248,6 +249,16 @@ export const testSyncSchema = async (db: DB, dbo: DBHandlerServerInternal) => {
               )
             ).value === 4,
         );
+        assert.equal(errors.length, 0);
+
+        /* A draft made while read-only must not be replayed when writes are restored. */
+        await refresh(() =>
+          instance!.update({ publish: { [tableName]: { select: "*" } } }),
+        );
+        await single.$update({ value: 99 });
+        assert.equal(single.$get()?.value, 99);
+        await refresh(() => instance!.update({ publish: "*" }));
+        await waitForValue(4);
         assert.equal(errors.length, 0);
 
         await refresh(() => instance!.update({ publish: {} }));

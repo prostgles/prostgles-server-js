@@ -161,8 +161,8 @@ export const prepareNewData = ({
   const synced_field = tableConfig?.syncConfig?.synced_field;
 
   /* Update synced_field if sync is on and missing */
-  if (synced_field && !row[synced_field]) {
-    row[synced_field] = Date.now();
+  if (synced_field && (!Object.hasOwn(row, synced_field) || !row[synced_field])) {
+    row = { ...row, [synced_field]: Date.now() };
   }
 
   const data = getValidatedRow({

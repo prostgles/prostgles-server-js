@@ -1,7 +1,7 @@
 import { getEntries, isObject } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
 import type { ResolvedAuditConfig } from "./AuditTypes";
-import { isArray } from "../utils/utils";
+import { createIdentifierMap, isArray } from "../utils/utils";
 import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
 
 /** Resolve audit targets and column defaults against the completed schema. */
@@ -15,7 +15,7 @@ export const parseAuditConfig = (
   if (!tables.some((t) => t.name === audit.tableName)) {
     throw new Error(`Audit table name must exactly match a schema table name: ${audit.tableName}`);
   }
-  const result: ResolvedAuditConfig["tables"] = {};
+  const result: ResolvedAuditConfig["tables"] = createIdentifierMap();
 
   const entries = getEntries(audit.tables ?? {}).filter(([, value]) => value !== undefined);
   const exclusion = entries.some(([, value]) => value === 0);

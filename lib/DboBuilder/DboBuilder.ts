@@ -1,6 +1,7 @@
 import type pg from "pg-promise/typescript/pg-subset";
 import type { SQLHandler, SQLOptions } from "prostgles-types";
 import { getSerialisableError, tryCatchV2 } from "prostgles-types";
+import { createIdentifierMap } from "../utils/utils";
 import { getDBGeneratedSchema } from "../DBSchemaBuilder/getDBGeneratedSchema";
 import { getFunctionsTypescriptSchema } from "../DBSchemaBuilder/getFunctionsTypescriptSchema";
 import type { DB, Prostgles } from "../Prostgles";
@@ -75,7 +76,7 @@ export class DboBuilder {
     this.prostgles = prostgles;
     if (!this.prostgles.db) throw "db missing";
     this.db = this.prostgles.db;
-    this.dbo = {};
+    this.dbo = createIdentifierMap<TableHandler>();
     this.dboMap = new Map();
     this.queryStreamer = new QueryStreamer(this);
   }
@@ -303,7 +304,7 @@ export class DboBuilder {
 
     const { tableHooks } = this.prostgles.mergedTableConfig;
     this.dboMap = new Map();
-    this.dbo = {};
+    this.dbo = createIdentifierMap<TableHandler>();
     this.tablesOrViews.map((tov) => {
       const columnsForTypes = tov.columns.slice(0).sort((a, b) => a.name.localeCompare(b.name));
 
@@ -320,7 +321,7 @@ export class DboBuilder {
         tableOrViewInfo: tov,
         dboBuilder: this,
         tx: undefined,
-        hooks: tableHooks?.[tov.name],
+        hooks: tableHooks && Object.hasOwn(tableHooks, tov.name) ? tableHooks[tov.name] : undefined,
         joinPaths: this.shortestJoinPaths,
       });
       this.dbo[tov.name] = tableHandler;
@@ -457,7 +458,7 @@ export class DboBuilder {
         this.onCommitCallbacksByTransaction.set(t, onCommitCallbacks);
         this.onRollbackCallbacksByTransaction.set(t, onRollbackCallbacks);
 
-        const dbTX: DbTxTableHandlers = {};
+        const dbTX: DbTxTableHandlers = createIdentifierMap();
         const { tableHooks } = this.prostgles.mergedTableConfig;
         this.tablesOrViews?.map((tov) => {
           dbTX[tov.name] = new TableHandler({
@@ -465,7 +466,7 @@ export class DboBuilder {
             tableOrViewInfo: tov,
             dboBuilder: this,
             tx: { t, dbTX },
-            hooks: tableHooks?.[tov.name],
+            hooks: tableHooks && Object.hasOwn(tableHooks, tov.name) ? tableHooks[tov.name] : undefined,
             joinPaths: this.shortestJoinPaths,
           });
         });

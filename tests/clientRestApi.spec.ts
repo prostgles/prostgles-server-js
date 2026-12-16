@@ -198,7 +198,7 @@ export const clientRestApi = async (
     });
 
     await test("Rest api security", async () => {
-      const sensitiveKeys = ["constructor", "__proto__", "prototype"];
+      const sensitiveKeys = [...Object.getOwnPropertyNames(Object.prototype), "prototype"];
       for (const key of sensitiveKeys) {
         const res = await dbRest(key, "find", {}).catch((error) => error);
         assert.deepStrictEqual(res, {
@@ -227,13 +227,14 @@ export const clientRestApi = async (
   });
 };
 
-const post = async (
+export const post = async (
   {
+    endpoint = "http://127.0.0.1:3001",
     path,
     noAuth,
     token,
     onlyFirstParam,
-  }: { path: string; token: string; noAuth?: boolean; onlyFirstParam?: boolean },
+  }: { endpoint?: string; path: string; token: string; noAuth?: boolean; onlyFirstParam?: boolean },
   ...params: any[]
 ) => {
   const headers = new Headers({
@@ -246,7 +247,7 @@ const post = async (
     !params.length ? undefined
     : onlyFirstParam ? JSON.stringify(params[0])
     : JSON.stringify(params);
-  const res = await fetch(`http://127.0.0.1:3001/api/${path}`, {
+  const res = await fetch(`${endpoint}/api/${path}`, {
     method: "POST",
     headers,
     body,

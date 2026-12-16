@@ -28,7 +28,10 @@ export async function getParsedPublishTable(
     resolvedPublishObject ??
     (clientReq && (await this.getPublishObjectForUser(clientReq, clientInfo)));
 
-  const rawTableRule = publish?.[tableName];
+  if (!publish || !Object.hasOwn(publish, tableName)) {
+    return undefined;
+  }
+  const rawTableRule = publish[tableName];
   if (!rawTableRule || (isObject(rawTableRule) && Object.values(rawTableRule).every((v) => !v))) {
     return undefined;
   }

@@ -21,7 +21,7 @@ export const getAuditTableConfig = (
 
   const { tableName } = audit;
   if (!tableName) throw new Error("audit.tableName is required");
-  if (tableConfig?.[tableName]) {
+  if (tableConfig && Object.hasOwn(tableConfig, tableName)) {
     throw new Error("The audit table cannot also be defined in tableConfig");
   }
   const { created_at, execution_context } = AUDIT_TABLE_COLUMN_NAMES;

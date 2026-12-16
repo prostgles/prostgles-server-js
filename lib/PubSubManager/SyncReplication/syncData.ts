@@ -52,6 +52,10 @@ export function syncData(
   clientData: ClientExpressData | undefined,
   source: "trigger" | "client",
 ) {
+  /* The first client request starts the queue and reconciles changes made before its listeners were ready. */
+  if (!sync.syncQueue && source === "trigger") {
+    return Promise.resolve();
+  }
   const run = () =>
     runSyncData.call(this, sync, clientData, source).catch(async (error) => {
       if (this.sockets.get(sync.socket_id)?.connected) {

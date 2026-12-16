@@ -12,6 +12,7 @@ import { testAudit } from "./server/audit.spec";
 import { testAuditSubscriptionBenchmark } from "./server/auditSubscriptionBenchmark.spec";
 import { testSocketLifecycle } from "./server/socketLifecycle.spec";
 import { testAuthContract } from "./server/authContract.spec";
+import { testPrototypeNames } from "./server/prototypeNames.spec";
 import { testSyncSchema } from "./server/syncSchema.spec";
 import { testJoins } from "./server/joins.spec";
 import { testSelectRules } from "./server/selectRules.spec";
@@ -38,6 +39,7 @@ export const serverOnlyQueries = async (
   withUserRLS: typeof WithUserRLS,
 ) => {
   await describe("Server Only Queries", async () => {
+    await testPrototypeNames(pgDb);
     await testColumnSearch(pgDb);
     await testQueryCancellation(db, pgDb);
     await testTableConfigValidation(pgDb);

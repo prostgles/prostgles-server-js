@@ -1,6 +1,7 @@
 import type { AnyObject, InsertParams } from "prostgles-types";
-import { isObject, omitKeys } from "prostgles-types";
+import { isObject, omitKeys, pickKeys } from "prostgles-types";
 import type { ParsedTableRule } from "../../../PublishParser/PublishParser";
+import { createIdentifierMap } from "../../../utils/utils";
 import type { LocalParams, TableHandlers } from "../../DboBuilder";
 import type { TableHandler } from "../TableHandler";
 import type { ReferenceColumnInsert } from "./getReferenceColumnInserts";
@@ -41,7 +42,7 @@ export async function insertRowWithNestedRecords(
 
   const omittedKeys = extraKeys.concat(colInserts.map((c) => c.insertedFieldName));
 
-  const rootData: AnyObject = omitKeys(row, omittedKeys);
+  let rootData: AnyObject = omitKeys(row, omittedKeys);
 
   let insertedChildren: AnyObject[];
   let targetTableRules: ParsedTableRule;
@@ -85,15 +86,17 @@ export async function insertRowWithNestedRecords(
     }
     colInsert.inserted = colRows;
 
-    colInsert.insertedFieldRef.fcols.map((fcol, idx) => {
+    for (const [idx, fcol] of colInsert.insertedFieldRef.fcols.entries()) {
       const col = colInsert.insertedFieldRef.cols[idx];
-      if (!col) throw "Invalid column name for colInsert.insertedFieldRef.cols";
-      const foreignKey = colRow[fcol] as string | number;
-      rootData[col] = foreignKey;
-    });
+      if (!col) {
+        throw "Invalid column name for colInsert.insertedFieldRef.cols";
+      }
+      const foreignKey: unknown = colRow[fcol];
+      rootData = { ...rootData, [col]: foreignKey };
+    }
   }
 
-  const fullRootResult = await tableHandler.insert(
+  const fullRootResult: AnyObject = await tableHandler.insert(
     rootData,
     { returning: "*", onConflict: insertParams?.onConflict },
     undefined,
@@ -115,8 +118,7 @@ export async function insertRowWithNestedRecords(
   let returnData: AnyObject | undefined;
   const returning = insertParams?.returning;
   if (returning) {
-    const returnedRow: AnyObject = {};
-    returnData = returnedRow;
+    const returnedRow = createIdentifierMap<unknown>();
     const returningItems = await this.prepareReturning(
       returning,
       this.parseFieldFilter(tableRules?.insert?.returningFields),
@@ -131,6 +133,7 @@ export async function insertRowWithNestedRecords(
           colInsertResult?.singleInsert ? colInsertResult.inserted?.[0] : colInsertResult?.inserted;
         returnedRow[rs.alias] = inserted ?? fullRootResult[rs.alias];
       });
+    returnData = returnedRow;
   }
 
   for (const targetTable of extraKeys) {
@@ -184,6 +187,12 @@ export async function insertRowWithNestedRecords(
           !allowedNestedInserts ||
           allowedNestedInserts.some(({ table, column }) => table === this.name && column === name),
       );
+      const references = Object.fromEntries(
+        columnsReferencingRoot.map((column) => {
+          const { columnName, referencedColumnName } = getReferenceColumnNames(column);
+          return [columnName, fullRootResult[referencedColumnName]];
+        }),
+      );
       insertedChildren = await referencedInsert(
         this,
         dbTX,
@@ -197,14 +206,7 @@ export async function insertRowWithNestedRecords(
           },
         },
         targetTable,
-        childDataItems.map((childData) => {
-          const childRow = { ...childData };
-          columnsReferencingRoot.map((column) => {
-            const { columnName, referencedColumnName } = getReferenceColumnNames(column);
-            childRow[columnName] = fullRootResult[referencedColumnName];
-          });
-          return childRow;
-        }),
+        childDataItems.map((childData) => ({ ...childData, ...references })),
         rootOnConflict,
       );
     } else if (path.length === 3) {
@@ -242,7 +244,7 @@ export async function insertRowWithNestedRecords(
 
       /* Insert in key_lookup table */
       for (const insertedFile of insertedChildren) {
-        const linkingRow: AnyObject = {};
+        const linkingRow = createIdentifierMap<unknown>();
 
         columnsReferencingTarget.map((column) => {
           const { referencedColumnName } = getReferenceColumnNames(column);
@@ -267,21 +269,14 @@ export async function insertRowWithNestedRecords(
         "*",
         targetTableHandler.parseFieldFilter(targetTableRules.insert?.returningFields),
       );
-      const clientTargetInserts = insertedChildren.map((insertedChild) => {
-        const childRow = { ...insertedChild };
-        const returnedChild: AnyObject = {};
-        targetReturning.map((returningItem) => {
-          returnedChild[returningItem.alias] = childRow[returningItem.alias];
-        });
-        return returnedChild;
-      });
-
+      const aliases = targetReturning.map((item) => item.alias);
+      const clientTargetInserts = insertedChildren.map((child) => pickKeys(child, aliases, false));
       returnData[targetTable] =
         clientTargetInserts.length === 1 ? clientTargetInserts[0] : clientTargetInserts;
     }
   }
 
-  return returnData;
+  return returnData && { ...returnData };
 }
 
 const getReferenceColumnNames = (column: TableHandler["columns"][number]) => {

@@ -1,6 +1,7 @@
 //@ts-nocheck
 /* eslint-disable */
 import { AnyObject } from "prostgles-types";
+import { createIdentifierMap } from "../../utils/utils";
 
 export type Graph = {
   [key: string]: { [key: string]: number };
@@ -12,12 +13,12 @@ export const findShortestPath = (
   endNode: string,
 ): { distance: number; path: string[] } => {
   // establish object for recording distances from the start node
-  let distances: AnyObject = {};
-  distances[endNode] = "Infinity";
-  distances = { ...distances, ...graph[startNode] };
+  const distances = createIdentifierMap<number>();
+  distances[endNode] = Infinity;
+  Object.assign(distances, graph[startNode]);
 
   // track paths
-  const parents: AnyObject = { endNode: null };
+  const parents = createIdentifierMap<string>();
   for (const child in graph[startNode]) {
     parents[child] = startNode;
   }

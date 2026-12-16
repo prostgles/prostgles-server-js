@@ -189,14 +189,14 @@ export const runInsertUpdateQuery = async (args: RunInsertUpdateQueryArgs) => {
       throw new Error(`${actualCommand} ${name} records failed the check condition`);
     }
     if (returningRows) {
-      const returningRow: AnyObject = {};
+      const returningEntries: [string, unknown][] = [];
       for (const [newAlias, expectedAlias] of returningSelectKeyRemap.entries()) {
-        returningRow[expectedAlias] = tableRowWithReturning[newAlias];
+        returningEntries.push([expectedAlias, tableRowWithReturning[newAlias]]);
         if (newAlias.startsWith(RETURNING_ALIAS_PREFIX)) {
           delete tableRowWithReturning[newAlias];
         }
       }
-      returningRows.push(returningRow);
+      returningRows.push(Object.fromEntries(returningEntries));
     }
 
     const tableRow = mutation?.row ?? tableRowWithReturning;

@@ -1050,7 +1050,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const permanent = await insert({ mode: "permanent" });
           const failed = await status(permanent.job.id, "failed");
           assert.equal(failed.attempts, 1);
-          assert.deepEqual(failed.error, { message: "Permanent failure" });
+          assert.deepEqual(failed.error, { name: Error.name, message: "Permanent failure" });
           assert.equal(failed.output, null);
         },
       );
@@ -1079,6 +1079,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const failed = await status(job.id, "failed");
             assert.equal(failed.output, null);
             assert.deepEqual(failed.error, {
+              name: Error.name,
               message: "Job data and checkpoints must be finite JSON values",
             });
           }
@@ -1146,7 +1147,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           },
           {
             thrown: Object.assign(new Error("Job failure"), { code: "JOB_FAILURE", details }),
-            stored: { message: "Job failure", code: "JOB_FAILURE", details },
+            stored: { name: Error.name, message: "Job failure", code: "JOB_FAILURE", details },
           },
           { thrown: ["Job failure", details], stored: ["Job failure", details] },
           { thrown: "Job failure", stored: "Job failure" },
@@ -1864,8 +1865,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }
         },
       );
-      await t.test("skip, replace, cancellation and timeouts", async () => {
-        definitions.process!.onConflict = "skip";
+      await t.test("skip, replace, cancellation and timeouts", async (t) => {
+        const originalProcess = definitions.process!;
+        t.after(async () => {
+          definitions.process = originalProcess;
+          await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
+        });
+        definitions.process = { ...originalProcess, onConflict: "skip" };
         await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
         const { row, job } = await insert({ mode: "block" });
         await eventually(() => blocked.has(job.id));
@@ -1882,7 +1888,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         );
         await instance!.jobs.cancel(job.id);
         await status(job.id, "cancelled");
-        definitions.process!.onConflict = "replace";
+        definitions.process.onConflict = "replace";
         await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
         const replacing = await insert({ mode: "block" });
         await eventually(() => blocked.has(replacing.job.id));
@@ -1898,16 +1904,14 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           replacement.id,
         );
         await status(replacement.id, "succeeded");
-        definitions.process!.timeoutMs = 20;
-        definitions.process!.retry = { maxAttempts: 1 };
+        definitions.process.timeoutMs = 20;
+        definitions.process.retry = { maxAttempts: 1 };
         await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
         const timed = await insert({ mode: "block" });
         assert.deepEqual((await status(timed.job.id, "failed")).error, {
+          name: Error.name,
           message: "Job timed out",
         });
-        delete definitions.process!.timeoutMs;
-        delete definitions.process!.onConflict;
-        await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
       });
       await t.test("claims enforce concurrency and record attempt timestamps", async () => {
         other = await prostgles<JobTestSchema>(options);
@@ -2098,10 +2102,12 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             if (!cancelRequested) assert(completed.started_at);
             if (mode === "error") {
               assert.deepEqual(completed.error, {
+                name: Error.name,
                 message: "Extraction failed after recovery",
               });
             } else if (mode === "permanent") {
               assert.deepEqual(completed.error, {
+                name: Error.name,
                 message: "Permanent failure",
               });
             } else if (cancelRequested) {
@@ -3068,7 +3074,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 assert.equal(failure?.type, "job");
                 assert.equal(failure.operationName, run.job_name);
                 assert(failure.error instanceof Error);
-                assert.deepEqual(run.error, { message: failure.error.message });
+                assert.deepEqual(run.error, {
+                  name: failure.error.name,
+                  message: failure.error.message,
+                });
               } else {
                 await status(run.id, "succeeded");
               }

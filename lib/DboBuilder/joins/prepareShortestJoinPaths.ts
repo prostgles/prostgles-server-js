@@ -5,7 +5,7 @@ import type { Graph } from "./shortestPath";
 import { findShortestPath } from "./shortestPath";
 import type { JoinPaths } from "../ViewHandler/ViewHandler";
 import { getInferredJoins } from "./getInferredJoins";
-import { sortedArraysMatch } from "../../utils/utils";
+import { createIdentifierMap, sortedArraysMatch } from "../../utils/utils";
 import { prepareComputedJoins } from "./computedJoins";
 
 type Result = {
@@ -137,14 +137,14 @@ export const prepareShortestJoinPaths = (dboBuilder: DboBuilder): Result => {
   }
 
   // Make joins graph
-  const joinGraph: Graph = {};
+  const joinGraph: Graph = createIdentifierMap();
   joins.forEach(({ tables: [firstTable, secondTable] }) => {
     if (firstTable === secondTable) return;
 
-    joinGraph[firstTable] ??= {};
+    joinGraph[firstTable] ??= createIdentifierMap();
     joinGraph[firstTable][secondTable] = 1;
 
-    joinGraph[secondTable] ??= {};
+    joinGraph[secondTable] ??= createIdentifierMap();
     joinGraph[secondTable][firstTable] = 1;
   });
   const tables = Array.from(new Set(joins.flatMap((t) => t.tables)));

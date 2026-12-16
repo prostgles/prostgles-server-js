@@ -1,5 +1,6 @@
 import type { AnyObject, UpdateParams } from "prostgles-types";
 import type { ParsedTableRule } from "../../PublishParser/PublishParser";
+import { createIdentifierMap } from "../../utils/utils";
 import type { Filter, LocalParams } from "../DboBuilder";
 import { getErrorAsObject, getSerializedClientErrorFromPGError } from "../DboBuilder";
 import { getReturnTypeQuery } from "../ViewHandler/getReturnTypeQuery";
@@ -101,7 +102,7 @@ export async function update(
      */
     const nData = { ...data };
     const nestedInserts = getReferenceColumnInserts(this, nData, true);
-    const nestedInsertsResultsObj: Record<string, any> = {};
+    const nestedInsertsResultsObj = createIdentifierMap<unknown>();
     if (nestedInserts.length) {
       const updateCount = await this.count(
         updateFilter.filter,

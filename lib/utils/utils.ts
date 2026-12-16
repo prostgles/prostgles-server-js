@@ -30,6 +30,13 @@ const canBeUsedAsIsInTypescript = (str: string): boolean => {
 
 export const isArray = <T>(data: T): data is Extract<T, readonly unknown[]> => Array.isArray(data);
 
+/* PostgreSQL identifiers can be any key, including __proto__ and constructor. */
+export const createIdentifierMap = <Value>(): Record<string, Value> => {
+  const entries = {};
+  Object.setPrototypeOf(entries, null);
+  return entries;
+};
+
 export const sortedArraysMatch = (a: string[], b: string[]): boolean => {
   return isEqual(a.toSorted(), b.toSorted());
 };

@@ -6,9 +6,10 @@ import { getAuditProtection, getAuditWriterName } from "./getAuditTableConfig";
 import { AUDIT_TABLE_COLUMN_NAMES } from "./AuditTable";
 import { USER_SESSION_SETTING } from "../DboBuilder/sessionSettings";
 import { AUDIT_EXECUTION_PREFIX } from "./withAuditQueryContext";
+import { createIdentifierMap } from "../utils/utils";
 
 export const getAuditTriggerConfig = (audit: ResolvedAuditConfig): TableConfig => {
-  const result: TableConfig = {};
+  const result: TableConfig = createIdentifierMap();
   const columns = AUDIT_TABLE_COLUMN_NAMES;
   const insertColumns = [
     columns.schema_name,

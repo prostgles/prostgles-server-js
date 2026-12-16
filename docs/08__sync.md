@@ -24,4 +24,4 @@ Used internally to setup sync
 #### Return type
 #### <span style="color: green;">DbTableSync</span>
   - **unsync** <span style="color: red">required</span> <span style="color: green;">() =&gt; void</span>
-  - **syncData** <span style="color: red">required</span> <span style="color: green;">(data?: AnyObject[] | undefined, deleted?: AnyObject[] | undefined, cb?: ((err?: any) =&gt; void) | undefined) =&gt; void</span>
+  - **syncData** <span style="color: red">required</span> <span style="color: green;">(data?: AnyObject[] | undefined) =&gt; Promise&lt;void&gt;</span>
