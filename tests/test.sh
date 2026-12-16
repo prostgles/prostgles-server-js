@@ -7,9 +7,7 @@ npm run build
 package_directory=../debug/ci-package
 mkdir -p "$package_directory"
 package_tarball=$(npm pack .. --ignore-scripts --pack-destination "$package_directory" --silent)
-# Use the root build even when testing an unpublished prostgles-types fix.
-npm install --prefix server --no-save --package-lock=false \
-  "$package_directory/$package_tarball" ../node_modules/prostgles-types
+npm install --prefix server --no-save --package-lock=false "$package_directory/$package_tarball"
 
 node checkProstglesTypes.js
 npm run typecheck
