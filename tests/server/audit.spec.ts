@@ -242,10 +242,6 @@ export async function testAudit(parentDb: DB) {
         }
         await result.sql(`CREATE OR REPLACE FUNCTION audit_test_manual() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END;';
           CREATE TRIGGER audit_test_manual AFTER INSERT ON audit_test_source FOR EACH ROW EXECUTE FUNCTION audit_test_manual();`);
-        const originalAudit = prgl.opts.audit;
-        prgl.opts.audit = { ...audit, tableName: '"audit_events"' };
-        assert.throws(() => prgl.resolvedAuditConfig, /must exactly match/);
-        prgl.opts.audit = originalAudit;
         assert.equal(prgl.resolvedAuditConfig?.tableName, audit.tableName);
         assert.deepEqual(prgl.resolvedAuditConfig.tables.audit_test_source, {
           idColumns: ["a", "b"],
@@ -484,6 +480,7 @@ export async function testAudit(parentDb: DB) {
             );
             assert.deepEqual(row.execution_context, {
               runId: execution.runId,
+              initiatedBy: null,
               invocations: [
                 {
                   type: "jobControl",
@@ -536,7 +533,7 @@ export async function testAudit(parentDb: DB) {
         for (const command of ["insert", "update", "delete"]) {
           await assert.rejects(
             parseAuditRule({ select: "*", [command]: "*" }),
-            /Audit table .* only supports select publish rules/,
+            /is disabled by tableConfig.*publishRestrictions/,
           );
         }
 
@@ -958,6 +955,14 @@ export async function testAudit(parentDb: DB) {
           assert.deepEqual(await managedTriggers(), beforeReaderTriggers);
           await readerResult.restart();
           assert.deepEqual(await managedTriggers(), beforeReaderTriggers);
+          /* The shared tableConfig check rejects an audit table excluded by schemaFilter. */
+          await assert.rejects(
+            readerResult.update({
+              audit: { tableName: audit.tableName },
+              schemaFilter: { audit_test: 1 },
+            }),
+            /Table config name must exactly match a schema table name: audit_events/,
+          );
         } finally {
           await readerResult.destroy();
         }

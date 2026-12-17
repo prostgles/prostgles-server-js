@@ -1,6 +1,6 @@
 import type { AnyObject } from "prostgles-types";
 import { createServerSideRequest } from "../Auth/utils/serverSideRequest";
-import { runJobControl } from "../ExecutionContext";
+import { createExecutionContext, runJobControl } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { runClientRequest } from "../runClientRequest";
 import { controlJob } from "./controlJob";
@@ -37,6 +37,16 @@ export const createJobsAPI = (prostgles: Prostgles, dbx: object | undefined): Jo
     return (await publishParser.getPublishParams(clientReq, undefined)).user?.id;
   };
 
+  const runJobStart = <T>(
+    requestedUserId: string | undefined,
+    callback: (transaction: JobTransaction, userId: string | undefined) => Promise<T>,
+  ) =>
+    runInTransaction(async (transaction) => {
+      const userId = await getUserId(requestedUserId);
+      const execution = createExecutionContext(prostgles.getExecution(), undefined, userId);
+      return prostgles.runWithExecution(execution, () => callback(transaction, userId));
+    });
+
   return {
     withTransaction: (dbx) => {
       prostgles.dboBuilder.getTransactionForHandlers(dbx);
@@ -63,12 +73,8 @@ export const createJobsAPI = (prostgles: Prostgles, dbx: object | undefined): Jo
       return dbx ? runInTransaction(read) : read(undefined);
     },
     start: (name, params = {}, options) =>
-      runInTransaction(async (transaction) =>
-        startJob(prostgles, transaction, name, {
-          params,
-          row: options?.row,
-          userId: await getUserId(options?.userId),
-        }),
+      runJobStart(options?.userId, (transaction, userId) =>
+        startJob(prostgles, transaction, name, { params, row: options?.row, userId }),
       ),
     cancel: (id) =>
       runInTransaction(async (transaction) => {
@@ -86,8 +92,7 @@ export const createJobsAPI = (prostgles: Prostgles, dbx: object | undefined): Jo
         );
       }),
     rerun: (id, params = {}, options) =>
-      runInTransaction(async (transaction) => {
-        const userId = await getUserId(options?.userId);
+      runJobStart(options?.userId, async (transaction, userId) => {
         const job = await getJobTableHandler(prostgles, transaction).findOne({ id });
         if (!job) throw new Error("Job not found");
         const enqueue = () =>

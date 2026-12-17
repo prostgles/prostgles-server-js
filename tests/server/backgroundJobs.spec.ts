@@ -18,6 +18,8 @@ import prostgles, {
   createJobDefiner,
   createJobControlFunctionDefiner,
   defineFunction,
+  type AuditTableRow,
+  type InvocationAuditRow,
   type DBOFullyTyped,
   type ExecutionContext,
   type InitResult,
@@ -31,6 +33,7 @@ import prostgles, {
   type RowTrigger,
 } from "prostgles-server";
 import { Prostgles, type DB } from "prostgles-server/dist/Prostgles";
+import { createExecutionContext } from "prostgles-server/dist/ExecutionContext";
 import type { JobInsertRecord } from "prostgles-server/dist/Jobs/JobTypes";
 import type {
   DBHandlerServer,
@@ -39,7 +42,11 @@ import type {
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import { parseCronSchedule } from "prostgles-server/dist/Jobs/cronSchedule";
 import { claimJob } from "prostgles-server/dist/Jobs/claimJob";
-import { runJob } from "prostgles-server/dist/Jobs/runJob";
+import {
+  maxJobLogEntries,
+  maxJobLogMessageLength,
+  runJob,
+} from "prostgles-server/dist/Jobs/runJob";
 import { pendingChildBatchSize } from "prostgles-server/dist/Jobs/startPendingJobs";
 import type { TableHandler } from "prostgles-server/dist/DboBuilder/TableHandler/TableHandler";
 import { createServerSideRequest } from "prostgles-server/dist/Auth/utils/serverSideRequest";
@@ -54,6 +61,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
     const db = pgp({ ...getConnectionDetails(parentDb), database } as unknown as Parameters<
       typeof pgp
     >[0]);
+    const aliceId = randomUUID();
+    const bobId = randomUUID();
+    const adminId = randomUUID();
     const table = "records";
     const queueName = `queue_${randomUUID().slice(0, 8)}` as const;
     const queue = `"${queueName}"`;
@@ -111,6 +121,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           progress,
           progressMessage,
           progressWithMessage,
+          log,
+          logProgress,
+          warn,
           fail,
           params,
           user,
@@ -140,7 +153,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             return jobOutput as JobValue | undefined;
           }
           if (row.mode === "retry") {
+            await log("Starting");
             if (run.attempt === 1) {
+              await warn("First attempt only");
               await checkpoint.set({ done: 1 });
               throw new Error("Transient failure");
             }
@@ -148,6 +163,16 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }
           await checkpoint.set(null);
           assert.equal(await checkpoint.get(), null);
+          if (row.mode === "logs") {
+            await log(Array.from({ length: maxJobLogEntries + 1 }, (_, index) => String(index)));
+            const running = await instance!.jobs.get(run.id);
+            assert.equal(running?.logs?.length, maxJobLogEntries);
+            assert.equal(withoutTimestamp(running.logs[0]), "1");
+            await logProgress("Next", { done: 1, total: 2 });
+            await log("x".repeat(maxJobLogMessageLength + 1));
+            await log([]);
+            fail("After logging");
+          }
           if (row.mode === "progress") {
             for (const [done, total] of [
               [-1, 1],
@@ -159,7 +184,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               await assert.rejects(progress(done, total), /Invalid job progress/);
             }
             await progressMessage("Preparing");
+            await warn("Missing link");
             const initialProgress = (await instance!.jobs.get(run.id))!;
+            assert.deepEqual(initialProgress.warnings, ["Missing link"]);
             assert.equal(initialProgress.progress_message, "Preparing");
             assert.equal(initialProgress.progress_numeric, null);
             await progress(1, 2);
@@ -168,6 +195,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const numericProgress = (await instance!.jobs.get(run.id))!;
             assert.deepEqual(numericProgress.progress_numeric, { done: 1, total: 2 });
             assert.equal(numericProgress.progress_message, null);
+            await warn("Unsupported format");
             await progressWithMessage(2, 2, "Complete");
             return;
           }
@@ -181,7 +209,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
     const defineJobControl = createJobControlFunctionDefiner<JobTestSchema>()(controlDefinitions);
     const users = {
       isLookupTable: {
-        values: { alice: { type: "member" }, bob: { type: "member" }, admin: { type: "admin" } },
+        values: {
+          [aliceId]: { type: "member" },
+          [bobId]: { type: "member" },
+          [adminId]: { type: "admin" },
+        },
       },
     };
     const auth = {
@@ -212,7 +244,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       auth,
       functions: {
         members: {
-          userFilter: { id: "alice" },
+          userFilter: { id: aliceId },
           functions: {
             controlRecord: defineJobControl({
               jobName: "process",
@@ -291,8 +323,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 {}
               : {
                   $or:
-                    user?.id === "alice" ?
-                      [{ job_name: "process" }, { job_name: "manual", user_id: "alice" }]
+                    user?.id === aliceId ?
+                      [{ job_name: "process" }, { job_name: "manual", user_id: aliceId }]
                     : [{ job_name: "forbidden" }],
                 },
           },
@@ -354,9 +386,41 @@ export const testBackgroundJobs = async (parentDb: DB) => {
     try {
       await t.test("validates jobs after onMount and again on refresh", async (t) => {
         const validationDatabase = `${database}_validation`;
+        const invocationsTableName = "function_invocations";
         await parentDb.none(`CREATE DATABASE ${validationDatabase}`);
         let contextsCreated = 0;
+        const delegatedRuns = new Map<
+          string,
+          { runId: string; signal: AbortSignal; delegatedJobId: string }
+        >();
         const validationJobs = {
+          retry: createJobDefiner()({
+            trigger: { type: "manual" },
+            retention: "forever",
+            runAs: "user",
+            retry: { maxAttempts: 2, delayMs: 0 },
+            run: ({ run }) => {
+              if (run.reason !== "retry") {
+                throw new Error("First attempt failed");
+              }
+              return Promise.resolve();
+            },
+          }),
+          delegate: createJobDefiner()({
+            trigger: { type: "manual" },
+            retention: "forever",
+            runAs: { userId: bobId },
+            run: async ({ run, signal, user, dbo }) => {
+              const execution = prgl.getExecution();
+              assert(execution);
+              assert.equal(user?.id, bobId);
+              assert.equal(execution.user?.id, user.id);
+              assert(dbo.job_validation_setup!.insert);
+              const { jobId: delegatedJobId } = await prgl.jobs.api.start("retry");
+              delegatedRuns.set(run.id, { runId: execution.runId, signal, delegatedJobId });
+              await eventually(() => released.has(run.id));
+            },
+          }),
           process: createJobDefiner()({
             trigger: {
               type: "row",
@@ -365,12 +429,14 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               jobIdColumn: "job_id",
               when: { id: { $gt: 0 } },
             },
+            retry: { maxAttempts: 2, delayMs: 0 },
             run: async ({ dbo, run }) => {
               await dbo.job_validation_setup!.insert!({ job_id: run.id });
+              return run.id;
             },
           }),
         };
-        const prgl = new Prostgles({
+        const prgl: Prostgles = new Prostgles({
           dbConnection: {
             ...getConnectionDetails(db),
             database: validationDatabase,
@@ -378,16 +444,26 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           onReady: () => {},
           audit: {
             tableName: "job_validation_audit",
+            invocationsTableName,
             tables: { job_validation_setup: 1, job_validation_queue: 1 },
           },
           auth,
-          publish: ({ user }) => ({
-            job_validation_target: { select: "*", insert: "*" },
-            job_validation_setup: { select: "*" },
-            job_validation_queue: {
-              select: { fields: "*", forcedFilter: { user_id: user?.id } },
-            },
-          }),
+          publish: ({ user }) => {
+            const execution = prgl.getExecution();
+            if (execution?.job?.name === "delegate") {
+              assert.equal(execution.user?.id, user?.id);
+            }
+            return {
+              [invocationsTableName]: {
+                select: user && { fields: "*", forcedFilter: { initiated_by: user.id } },
+              },
+              job_validation_target: { select: "*", insert: "*" },
+              job_validation_setup: { select: "*", insert: user?.id === bobId && "*" },
+              job_validation_queue: {
+                select: { fields: "*", forcedFilter: { user_id: user?.id } },
+              },
+            };
+          },
           tableConfig: {
             users,
             job_validation_setup: {
@@ -407,8 +483,18 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             definitions: validationJobs,
           },
           functions: {
+            workers: {
+              userFilter: { id: bobId },
+              functions: {
+                failBeforeWrite: defineFunction({
+                  run: () => {
+                    throw new Error("Failed before writing");
+                  },
+                }),
+              },
+            },
             members: {
-              userFilter: { id: "alice" },
+              userFilter: { id: aliceId },
               functions: {
                 control: createJobControlFunctionDefiner()(validationJobs)({
                   jobName: "process",
@@ -430,6 +516,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           result = await prgl.init(() => {}, { type: "init" });
           assert.equal(contextsCreated, 1);
           const initialized = result;
+          const invocations = initialized.db[invocationsTableName]!;
           /* Rejected updates must leave the published control usable by the next client. */
           const liveFunctions = prgl.opts.functions!;
           const members = liveFunctions.members!;
@@ -456,7 +543,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await t.test(
             "audit links job executions in both directions and applies job visibility",
             async () => {
-              const alice = await initialized.getClientDBHandlers({ userId: "alice" }, undefined);
+              const alice = await initialized.getClientDBHandlers({ userId: aliceId }, undefined);
               const { job_id: jobId } = await alice.clientDb.job_validation_target!.insert!(
                 { id: 1 },
                 { returning: "*" },
@@ -473,7 +560,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                   select: { id: 1 as const },
                 },
               };
-              const bob = await initialized.getClientDBHandlers({ userId: "bob" }, undefined);
+              const bob = await initialized.getClientDBHandlers({ userId: bobId }, undefined);
+              assert.equal(await invocations.count!(), 0);
               const sourceFilter = { table_name: "job_validation_setup" };
               const aliceHistory = alice.clientDb[audit.tableName]!;
               assert.deepEqual(await aliceHistory.find!(sourceFilter, { select: jobSelect }), [
@@ -515,6 +603,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 await prgl.runWithExecution(
                   {
                     runId: randomUUID(),
+                    initiatedBy: null,
                     job: contextJobId ? { id: contextJobId, name: "process" } : undefined,
                     user: undefined,
                     clientReq: undefined,
@@ -523,6 +612,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                         type: "function",
                         id: invocationId,
                         functionName: "process",
+                        runAs: null,
                         relatedRecords: [],
                       },
                     ],
@@ -554,8 +644,126 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 { job: [{ id: controlled.id }] },
                 { job: [{ id: controlled.id }] },
               ]);
+              assert.equal(await bob.clientDb[invocationsTableName]!.count!(), 0);
+              assert.equal(
+                await alice.clientDb[invocationsTableName]!.count!({ name: "control" }),
+                2,
+              );
             },
           );
+          await t.test("job control succeeds when logging its outcome fails", async (t) => {
+            const alice = await initialized.getClientDBHandlers({ userId: aliceId }, undefined);
+            await initialized.sql("INSERT INTO job_validation_target (id) VALUES (3)");
+            await initialized.sql(
+              `ALTER TABLE ${invocationsTableName} ADD CONSTRAINT reject_success CHECK (event <> 'succeeded') NOT VALID`,
+            );
+            try {
+              const errors = t.mock.method(console, "error");
+              const result = await alice.clientMethods.control!.run({ row: { id: 3 } });
+              assert(isObject(result) && typeof result.jobId === "string");
+              const { jobId } = result;
+              await eventually(async () => !!(await initialized.jobs.get(jobId))?.finished_at);
+              const job = await initialized.jobs.get(jobId);
+              assert.equal(job?.status, "succeeded");
+              assert.equal(job.attempts, 1);
+              assert.equal(job.output, jobId);
+              assert.equal(await invocations.count!({ job_id: jobId }), 0);
+              assert.equal(errors.mock.callCount(), 1);
+            } finally {
+              await initialized.sql(
+                `ALTER TABLE ${invocationsTableName} DROP CONSTRAINT reject_success`,
+              );
+            }
+          });
+          await t.test("an explicit job user preserves a system initiator", async () => {
+            const { jobId } = await prgl.runWithExecution(createExecutionContext(undefined), () =>
+              initialized.jobs.start("retry", {}, { userId: bobId }),
+            );
+            const job = await initialized.jobs.get(jobId);
+            assert.equal(job?.user_id, bobId);
+            assert.equal(job.initiated_by, null);
+          });
+          await t.test("runAs isolates permissions and preserves the initiator", async () => {
+            for (const userId of [aliceId, undefined]) {
+              const { jobId } = await initialized.jobs.start("delegate", {}, { userId });
+              await eventually(() => delegatedRuns.has(jobId));
+              const { runId, signal, delegatedJobId } = delegatedRuns.get(jobId)!;
+              const request = { userId: bobId, runId };
+              const expectedStatus = userId ? "succeeded" : "cancelled";
+              try {
+                const { clientDb, clientMethods } = await initialized.getClientDBHandlers(
+                  request,
+                  undefined,
+                );
+                await assert.rejects(
+                  initialized.getClientDBHandlers({ userId: aliceId, runId }, undefined),
+                  /not available to this user/,
+                );
+                await assert.rejects(clientMethods.failBeforeWrite!.run(), /Failed before writing/);
+                await clientDb.job_validation_setup!.insert!({ job_id: jobId });
+                const history = await initialized._db.one<AuditTableRow>(
+                  `SELECT * FROM job_validation_audit
+                   WHERE table_name = 'job_validation_setup' AND new_row->>'job_id' = $1`,
+                  [jobId],
+                );
+                assert.equal(history.actor?.id, bobId);
+                assert.deepEqual(history.execution_context, {
+                  runId,
+                  initiatedBy: userId ?? null,
+                  job: { id: jobId, name: "delegate" },
+                  invocations: [
+                    { type: "function", id: jobId, functionName: "delegate", runAs: bobId },
+                  ],
+                });
+                if (userId) {
+                  released.add(jobId);
+                  await eventually(
+                    async () => (await initialized.jobs.get(jobId))?.status === "succeeded",
+                  );
+                } else {
+                  await initialized.jobs.cancel(jobId);
+                  await eventually(() => signal.aborted);
+                }
+                await assert.rejects(clientDb.job_validation_setup!.find!(), /is not running/);
+                await assert.rejects(
+                  initialized.getClientDBHandlers(request, undefined),
+                  /is not running/,
+                );
+              } finally {
+                released.add(jobId);
+              }
+              await eventually(
+                async () => (await initialized.jobs.get(jobId))?.status === expectedStatus,
+              );
+              assert.equal((await initialized.jobs.get(jobId))?.user_id, userId ?? null);
+              await eventually(
+                async () => (await initialized.jobs.get(delegatedJobId))?.status === "succeeded",
+              );
+              const child = await initialized.jobs.get(delegatedJobId);
+              assert.equal(child?.user_id, bobId);
+              assert.equal(child.run_as, bobId);
+              assert.equal(child.initiated_by, userId ?? null);
+              assert.equal(child.attempts, 2);
+              assert.equal(await invocations.count!({ job_id: delegatedJobId }), 0);
+
+              /* Only the published function inside the job appears in invocation history. */
+              const calls = await initialized._db.any<InvocationAuditRow>(
+                "SELECT * FROM $1:name WHERE job_id = $2 ORDER BY id",
+                [invocationsTableName, jobId],
+              );
+              assert.deepEqual(
+                calls.map(({ event }) => event),
+                ["started", "failed"],
+              );
+              for (const call of calls) {
+                assert.equal(call.name, "failBeforeWrite");
+                assert.equal(call.run_id, runId);
+                assert.equal(call.parent_invocation_id, null);
+                assert.equal(call.initiated_by, userId ?? null);
+                assert.equal(call.run_as, bobId);
+              }
+            }
+          });
           await prgl.refreshDBO();
           assert.equal(contextsCreated, 2);
           const definition = prgl.opts.jobs!.definitions.process!;
@@ -618,7 +826,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       });
       await db.none(`CREATE TABLE ${table} (
         id SERIAL PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1, enabled BOOLEAN NOT NULL DEFAULT TRUE,
-        owner TEXT NOT NULL DEFAULT 'alice', mode TEXT, note TEXT, updated TIMESTAMPTZ DEFAULT now(),
+        owner UUID NOT NULL DEFAULT '${aliceId}', mode TEXT, note TEXT, updated TIMESTAMPTZ DEFAULT now(),
         job_id UUID CHECK (note IS DISTINCT FROM 'reject job link' OR job_id IS NULL)
       )`);
       instance = await prostgles<JobTestSchema>(options);
@@ -642,6 +850,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         };
         const checkProgress = (job: JobRecord) => {
           job.progress_message satisfies string | null;
+          job.logs satisfies (string | null)[] | null;
+          job.warnings satisfies (string | null)[] | null;
           job.progress_numeric satisfies { done: number; total: number } | null;
           job.output satisfies JobValue;
           if (job.status !== "succeeded") job.output satisfies null;
@@ -1008,6 +1218,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const { row, job } = await insert({ mode: "retry" });
           const completed = await status(job.id, "succeeded");
           assert.equal(completed.attempts, 2);
+          assert.equal(completed.warnings, null);
+          assert.deepEqual(completed.logs?.map(withoutTimestamp), [
+            "Starting",
+            "[attempt 2] Starting",
+          ]);
           assert.equal(completed.error, null);
           assert.deepEqual(completed.output, { attempt: 2, size: 10 });
           assert.deepEqual(completed.progress_numeric, { done: 1, total: 1 });
@@ -1040,6 +1255,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 type: "function",
                 id,
                 functionName: "process",
+                runAs: null,
                 relatedRecords: [{ argName: "row", tableName: table, rowPart: { id: row.id } }],
               },
             ]);
@@ -1104,40 +1320,49 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         assert.equal(completed.error, null);
         assert.deepEqual(completed.output, { attempt: 2 });
       });
-      await t.test(
-        "reports numeric progress and its message together or independently",
-        async () => {
-          const { job } = await insert({ mode: "progress" });
-          const completed = await status(job.id, "succeeded");
-          assert.equal(completed.progress_message, "Complete");
-          assert.equal(completed.output, null);
-          assert.deepEqual(completed.progress_numeric, { done: 2, total: 2 });
-          for (const progress of [
-            { done: 1 },
-            { total: 1 },
-            { done: "1", total: 1 },
-            { done: 1, total: "1" },
-            "loading",
-          ]) {
-            await assert.rejects(
-              db.none(
-                `UPDATE ${queue} SET progress_numeric = \${progress:json} WHERE id = \${jobId}`,
-                { jobId: job.id, progress },
-              ),
-            );
-          }
-          await instance!.db[queueName]!.update(
-            { id: job.id },
-            { progress_numeric: null, progress_message: "" },
+      await t.test("job logs retain bounded ordered batches after failure", async () => {
+        const { job } = await insert({ mode: "logs" });
+        const { logs, progress_message, progress_numeric } = await status(job.id, "failed");
+        assert.equal(progress_message, "Next");
+        assert.deepEqual(progress_numeric, { done: 1, total: 2 });
+        assert.equal(logs?.length, maxJobLogEntries);
+        assert.equal(withoutTimestamp(logs[0]), "3");
+        assert.equal(withoutTimestamp(logs.at(-2)), "Next");
+        assert.ok(logs.at(-1)?.endsWith(`${"x".repeat(maxJobLogMessageLength - 1)}…`));
+      });
+      await t.test("reports progress independently of ordered, live warnings", async () => {
+        const { job } = await insert({ mode: "progress" });
+        const completed = await status(job.id, "succeeded");
+        assert.equal(completed.progress_message, "Complete");
+        assert.equal(completed.logs, null);
+        assert.deepEqual(completed.warnings, ["Missing link", "Unsupported format"]);
+        assert.equal(completed.output, null);
+        assert.deepEqual(completed.progress_numeric, { done: 2, total: 2 });
+        for (const progress of [
+          { done: 1 },
+          { total: 1 },
+          { done: "1", total: 1 },
+          { done: 1, total: "1" },
+          "loading",
+        ]) {
+          await assert.rejects(
+            db.none(
+              `UPDATE ${queue} SET progress_numeric = \${progress:json} WHERE id = \${jobId}`,
+              { jobId: job.id, progress },
+            ),
           );
-          const cleared = (await instance!.jobs.get(job.id))!;
-          assert.equal(cleared.progress_numeric, null);
-          assert.equal(cleared.progress_message, "");
-          const schema = (await instance!.getTSSchema()).tsSchema;
-          assert(schema.includes("done: number;"));
-          assert(schema.includes("total: number;"));
-        },
-      );
+        }
+        await instance!.db[queueName]!.update(
+          { id: job.id },
+          { progress_numeric: null, progress_message: "" },
+        );
+        const cleared = (await instance!.jobs.get(job.id))!;
+        assert.equal(cleared.progress_numeric, null);
+        assert.equal(cleared.progress_message, "");
+        const schema = (await instance!.getTSSchema()).tsSchema;
+        assert(schema.includes("done: number;"));
+        assert(schema.includes("total: number;"));
+      });
       await t.test("failures retain structured JSONB errors", async () => {
         const details = { operation: "extract", retryable: false };
         for (const { thrown, stored } of [
@@ -1193,7 +1418,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test("queue serializes each row and re-fetches it at run start", async (t) => {
-        const userId = "alice";
+        const userId = aliceId;
         const alice = await instance!.getClientDBHandlers({ userId }, undefined);
         const row = await alice.clientDb[table].insert({ mode: "block" }, { returning: "*" });
         const jobId = row.job_id;
@@ -1227,13 +1452,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test("publish controls job reads and functions control job actions", async () => {
         const { job, row: sourceRow } = await insert();
         await status(job.id, "succeeded");
-        await instance!.db[queueName]!.update({ id: job.id }, { user_id: "alice" });
+        await instance!.db[queueName]!.update({ id: job.id }, { user_id: aliceId });
         const visibleJob = { id: job.id, job_name: "process", status: "succeeded" };
-        assert.deepEqual(await instance!.jobs.get(job.id, { userId: "alice" }), visibleJob);
-        assert.equal(await instance!.jobs.get(job.id, { userId: "bob" }), undefined);
-        const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
-        const bob = await instance!.getClientDBHandlers({ userId: "bob" }, undefined);
-        const admin = await instance!.getClientDBHandlers({ userId: "admin" }, undefined);
+        assert.deepEqual(await instance!.jobs.get(job.id, { userId: aliceId }), visibleJob);
+        assert.equal(await instance!.jobs.get(job.id, { userId: bobId }), undefined);
+        const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
+        const bob = await instance!.getClientDBHandlers({ userId: bobId }, undefined);
+        const admin = await instance!.getClientDBHandlers({ userId: adminId }, undefined);
         assert.deepEqual(
           alice.clientSchema.methods.find((method) => method.name === "rerunJob")?.input,
           options.functions!.members!.functions.rerunJob!.input,
@@ -1270,7 +1495,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const rerun = (await alice.clientMethods.rerunJob!.run({ id: job.id, size: 30 })) as {
           jobId: string;
         };
-        assert.equal((await status(rerun.jobId, "succeeded")).user_id, "alice");
+        assert.equal((await status(rerun.jobId, "succeeded")).user_id, aliceId);
         await assert.rejects(
           async () => await alice.clientMethods.cancelJob!.run({ row: { id: job.id } }),
         );
@@ -1279,7 +1504,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         );
         const handler = instance!.db[queueName] as unknown as TableHandler;
         const prostgles = handler.dboBuilder.prostgles;
-        const clientReq = createServerSideRequest(prostgles, "alice");
+        const clientReq = createServerSideRequest(prostgles, aliceId);
         const rules = await prostgles.publishParser!.getValidatedRequestRuleWusr(
           { tableName: queueName, command: "find", clientReq },
           undefined,
@@ -1294,13 +1519,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           rules,
           {
             clientReq,
-            isRemoteRequest: { user: { id: "alice", type: "member" }, clientInfo: undefined },
+            isRemoteRequest: { user: { id: aliceId, type: "member" }, clientInfo: undefined },
           },
         );
         assert("unsubscribe" in subscription && typeof subscription.unsubscribe === "function");
         try {
           await eventually(() => !!observedActions?.includes("rerunJob"));
-          await instance!.db[table].update({ owner: "alice" }, { enabled: false });
+          await instance!.db[table].update({ owner: aliceId }, { enabled: false });
           await eventually(() => observedActions?.length === 0);
           await assert.rejects(async () => await alice.clientMethods.rerunJob!.run({ id: job.id }));
           await instance!.db[table].update({ id: sourceRow.id }, { enabled: true });
@@ -1328,7 +1553,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }),
           { message: /requires a user/ },
         );
-        const client = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+        const client = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
         const row = await client.clientDb[table].insert({}, { returning: "*" });
         const queued = (
           await records("target_row_pkey = ${targetRowPkey:json}", {
@@ -1336,14 +1561,25 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           })
         )[0]!;
         await status(queued.id, "succeeded");
-        assert.equal(seen.find((entry) => entry.id === queued.id)!.user, "alice");
+        assert.equal(seen.find((entry) => entry.id === queued.id)!.user, aliceId);
+        /* The worker reads the trigger row with the selected user's current permissions. */
+        definitions.process!.runAs = { userId: bobId };
+        await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
+        const denied = await instance!.jobs.rerun(queued.id, {}, { userId: aliceId });
+        assert.deepEqual((await status(denied.jobId, "failed")).error, {
+          name: "Error",
+          message: "Job row is missing or not permitted",
+        });
+        const allowed = await insert({ owner: bobId });
+        await status(allowed.job.id, "succeeded");
+        assert.equal(seen.find((entry) => entry.id === allowed.job.id)?.user, bobId);
         delete definitions.process!.runAs;
         await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
       });
       await t.test(
         "job controls validate and prepare in one callback, start, retry, rerun and cancel atomically",
         async () => {
-          const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+          const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
           for (const [name, triggerRowArgName, operation, allowedStatuses] of [
             ["rerunRecord", "row", "rerun", ["succeeded"]],
             ["cancelRecord", "row", "cancel", ["pending", "running"]],
@@ -1398,21 +1634,22 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             prostgles.runWithExecution(
               {
                 runId: randomUUID(),
+                initiatedBy: aliceId,
                 invocations: [],
-                user: { id: "alice", type: "member" },
-                clientReq: createServerSideRequest(prostgles, "alice"),
+                user: { id: aliceId, type: "member" },
+                clientReq: createServerSideRequest(prostgles, aliceId),
               },
               run,
             );
-          const manualRow = async (owner = "alice", note: string | null = null, enabled = true) =>
+          const manualRow = async (owner = aliceId, note: string | null = null, enabled = true) =>
             db.one<JobTestRow>(
               `INSERT INTO records (owner, note, enabled, mode) VALUES ($1, $2, $3, 'block') RETURNING *`,
               [owner, note, enabled],
             );
           for (const row of [
-            await manualRow("bob"),
-            await manualRow("alice", null, false),
-            await manualRow("alice", "deny control"),
+            await manualRow(bobId),
+            await manualRow(aliceId, null, false),
+            await manualRow(aliceId, "deny control"),
           ]) {
             await assert.rejects(control(row.id));
             assert.equal((await instance!.db.records.findOne({ id: row.id }))!.job_id, null);
@@ -1436,7 +1673,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             );
           }
           await db.none("UPDATE records SET note = NULL WHERE id = $1", [rejected.id]);
-          const row = await manualRow("alice", "prepared");
+          const row = await manualRow(aliceId, "prepared");
           for (const operation of [undefined, "unknown"]) {
             await assert.rejects(
               alice.clientMethods.controlRecord!.run({
@@ -1490,7 +1727,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           for (const hookExecution of controlHooks) {
             assert.equal(hookExecution.runId, execution.runId);
             assert.equal(hookExecution.job?.id, started.jobId);
-            assert.equal(hookExecution.user?.id, "alice");
+            assert.equal(hookExecution.user?.id, aliceId);
             assert.deepEqual(hookExecution.invocations.slice(0, -1), execution.invocations);
             assert.equal(hookExecution.invocations.at(-1)!.type, "trigger");
           }
@@ -1504,7 +1741,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             "only preparation and job linking mutate the row",
           );
           const firstRun = await status(started.jobId, "running");
-          assert.equal(firstRun.user_id, "alice");
+          assert.equal(firstRun.user_id, aliceId);
           assert.equal(firstRun.reason, "trigger");
           assert.deepEqual(firstRun.params, { size: 10 });
           assert.equal((await instance!.db.records.findOne({ id: row.id }))!.revision, 2);
@@ -1580,7 +1817,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await status(ownerJob.jobId, "running");
           let cancellation: Promise<PromiseSettledResult<unknown>[]> | undefined;
           await db.tx(async (gate) => {
-            await gate.none("UPDATE records SET owner = 'bob' WHERE id = $1", [changedOwner.id]);
+            await gate.none("UPDATE records SET owner = $1 WHERE id = $2", [
+              bobId,
+              changedOwner.id,
+            ]);
             cancellation = Promise.allSettled([cancel(changedOwner.id)]);
             await waitForControlClaims(gate, 1);
           });
@@ -1625,7 +1865,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               }),
               functions: {
                 members: {
-                  userFilter: { id: "alice" },
+                  userFilter: { id: aliceId },
                   functions: {
                     prepareRecords: defineJobControl({
                       jobName: "process",
@@ -1641,7 +1881,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 },
               },
             });
-            const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+            const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
             await alice.clientMethods.prepareRecords!.run({ row: { id: target.id } });
             for (const originalRow of [target, sibling]) {
               const row = (await instance!.db.records.findOne({ id: originalRow.id }))!;
@@ -1665,7 +1905,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await status(job.id, "succeeded");
           const handler = instance!.db[queueName] as unknown as TableHandler;
           const prostgles = handler.dboBuilder.prostgles;
-          const clientReq = createServerSideRequest(prostgles, "alice");
+          const clientReq = createServerSideRequest(prostgles, aliceId);
           const updateJob = () =>
             runClientRequest.call(
               prostgles,
@@ -1696,7 +1936,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           try {
             await instance!.update({ publish: ["*", { update: true }] });
             const writeOnlyClient = await instance!.getClientDBHandlers(
-              { userId: "alice" },
+              { userId: aliceId },
               undefined,
             );
             assert.equal(writeOnlyClient.clientSchema.err, undefined);
@@ -1704,15 +1944,15 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             await assert.rejects(updateJob());
             for (const publish of invalid) {
               await instance!.update({ publish });
-              const client = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+              const client = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
               assert.match(client.clientSchema.err!, /publish validation failed/);
               assert.equal(client.clientDb[queueName], undefined);
               // A direct request must also reject the rule without relying on the client schema.
-              await assert.rejects(updateJob(), /only supports select/);
+              await assert.rejects(updateJob(), /is disabled by tableConfig.*publishRestrictions/);
             }
             for (const publish of valid) {
               await instance!.update({ publish });
-              const client = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+              const client = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
               assert.equal(client.clientSchema.err, undefined);
               assert.equal((await client.clientDb[queueName]!.findOne({ id: job.id }))!.id, job.id);
               for (const command of ["insert", "update", "delete"]) {
@@ -1783,8 +2023,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               auth: {
                 ...options.auth!,
                 getUser: () => ({
-                  user: { id: "alice", type: "member" },
-                  clientUser: { id: "alice", type: "member" },
+                  user: { id: aliceId, type: "member" },
+                  clientUser: { id: aliceId, type: "member" },
                 }),
               },
             });
@@ -1801,7 +2041,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             };
             await update();
             assert.equal((await instance!.db[table].findOne({ id: row.id }))!.job_id, rerunId);
-            assert.equal((await status(rerunId, "succeeded")).user_id, "alice");
+            assert.equal((await status(rerunId, "succeeded")).user_id, aliceId);
           } finally {
             await instance!.update({
               publish: options.publish,
@@ -2153,7 +2393,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               /* Upgrade existing queue rows that predate these worker state columns. */
               await db.none(
                 `ALTER TABLE ${queue} DROP COLUMN stalled_count, DROP COLUMN max_stalled_count,
-                   DROP COLUMN started_at, DROP COLUMN child_jobs`,
+                   DROP COLUMN started_at, DROP COLUMN child_jobs,
+                   DROP COLUMN initiated_by, DROP COLUMN run_as, DROP COLUMN logs,
+                   ALTER COLUMN user_id TYPE TEXT`,
               );
             }
             instance = await prostgles<JobTestSchema>(options);
@@ -2162,6 +2404,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal(recovered.status, "running");
             assert(recovered.started_at);
             assert.equal(recovered.child_jobs, null);
+            assert.equal(recovered.logs, null);
             assert.equal(recovered.attempts, 1);
             assert.equal(recovered.stalled_count, 0);
             assert.equal(recovered.max_stalled_count, restart === 1 ? 3 : 0);
@@ -2283,7 +2526,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const { row, job } = await insert();
             assert.equal(row.note, "from link hook");
             await status(job.id, "succeeded");
-            const rerun = await instance!.jobs.rerun(job.id);
+            const rerun = await instance!.jobs.rerun(job.id, {}, { userId: aliceId });
             await status(rerun.jobId, "succeeded");
             const expectedLinks = [job.id, rerun.jobId];
             assert.deepEqual(beforeLinks, expectedLinks);
@@ -2297,7 +2540,12 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               rowJobs.filter((job) => job.job_name === "process").map((job) => job.id),
               expectedLinks,
             );
-            assert.equal(rowJobs.filter((job) => job.job_name === "observeLink").length, 2);
+            assert.deepEqual(
+              rowJobs
+                .filter((job) => job.job_name === "observeLink")
+                .map((job) => job.initiated_by),
+              [null, aliceId],
+            );
             for (const rowJob of rowJobs) await status(rowJob.id, "succeeded");
             const beforeRejection = (await records()).length;
             rejectLink = true;
@@ -2325,7 +2573,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const { row, job } = await insert();
           await status(job.id, "succeeded");
           assert.throws(() => instance!.jobs.withTransaction(instance!.db), /active transaction/);
-          const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+          const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
           for (const [rollback, useClientHandlers] of [
             [false, false],
             [true, false],
@@ -2343,7 +2591,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               assert.throws(() => jobs.withTransaction({ ...dbx }), /active transaction/);
               rerunId = (await jobs.rerun(job.id)).jobId;
               assert.equal((await jobs.get(rerunId))!.status, "pending");
-              assert.deepEqual(await jobs.get(rerunId, { userId: "alice" }), {
+              assert.deepEqual(await jobs.get(rerunId, { userId: aliceId }), {
                 id: rerunId,
                 job_name: "process",
                 status: "pending",
@@ -2491,7 +2739,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               return {
                 size: params.size,
                 userId: user?.id ?? null,
-                hasOtherOwners: (await dbo.records.count({ owner: { $ne: "alice" } })) > 0,
+                hasOtherOwners: (await dbo.records.count({ owner: { $ne: aliceId } })) > 0,
               };
             },
           });
@@ -2571,7 +2819,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               userId: null,
               hasOtherOwners:
                 (await instance!.db.records.count({
-                  owner: { $ne: "alice" },
+                  owner: { $ne: aliceId },
                 })) > 0,
             });
             const rerun = await instance!.jobs.rerun(jobId, { size: 20 });
@@ -2582,8 +2830,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             manual.runAs = "user";
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
             await assert.rejects(instance!.jobs.start("manual"), /requires a user/);
-            const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
-            const bob = await instance!.getClientDBHandlers({ userId: "bob" }, undefined);
+            const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
+            const bob = await instance!.getClientDBHandlers({ userId: bobId }, undefined);
             assert.equal(bob.clientMethods.startManualJob, undefined);
             const combinedInput = alice.clientMethods.startManualJob!.input;
             assert(combinedInput && isFunctionInputUnion(combinedInput));
@@ -2674,7 +2922,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const explicit = await instance!.jobs.start(
               "manual",
               { size: 30 },
-              { userId: "alice" },
+              { userId: aliceId },
             );
             const inherited = await startManual({ params: { size: 40 } });
             for (const [started, size] of [
@@ -2682,10 +2930,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               [inherited, 40],
             ] as const) {
               const result = await status(started.jobId, "succeeded");
-              assert.equal(result.user_id, "alice");
+              assert.equal(result.user_id, aliceId);
               assert.deepEqual(result.output, {
                 size,
-                userId: "alice",
+                userId: aliceId,
                 hasOtherOwners: false,
               });
             }
@@ -2735,7 +2983,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               running,
             );
             assert.deepEqual(
-              await instance!.jobs.start("manual", {}, { userId: "alice" }),
+              await instance!.jobs.start("manual", {}, { userId: aliceId }),
               running,
             );
             await assert.rejects(
@@ -2830,13 +3078,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.deepEqual(firstChild.target_row_pkey, { id: eligible.row.id });
             await status(firstChild.id, "succeeded");
             const row = { id: eligible.row.id };
-            const alternate = await instance!.jobs.start("alternate", {}, { row, userId: "alice" });
+            const alternate = await instance!.jobs.start("alternate", {}, { row, userId: aliceId });
             await status(alternate.jobId, "succeeded");
             await eventually(async () => (await children()).length === 2);
             const automatic = await children();
             assert.equal(automatic.length, 2);
             assert(automatic.every((child) => child.target_row_pkey.id === row.id));
-            assert(automatic.some((child) => child.user_id === "alice"));
+            assert(automatic.some((child) => child.user_id === aliceId));
 
             /* Fill a poll batch on one locked row while two workers deliver jobs on another row. */
             const sibling = defineJob({
@@ -2894,11 +3142,16 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }
         },
       );
-      await t.test("afterJobs links preserve mutation triggers on another row", async () => {
-        const { row: source } = await insert({ enabled: false });
-        const { row: related } = await insert({ enabled: false });
-        const parent = defineJob({ trigger: { type: "row", table, on: [] }, run: async () => {} });
+      await t.test("afterJobs and linked writes inherit the user and initiator", async () => {
+        const { row: source } = await insert({ enabled: false, owner: bobId });
+        const { row: related } = await insert({ enabled: false, owner: bobId });
+        const parent = defineJob({
+          trigger: { type: "row", table, on: [] },
+          runAs: { userId: bobId },
+          run: async () => {},
+        });
         const linked = defineJob({
+          runAs: "user",
           trigger: {
             type: "row",
             table,
@@ -2921,8 +3174,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                       commands: { update: 1 },
                       changedFields: ["job_id"],
                       validate: async ({ row, dbx }) => {
-                        if (row.id === source.id)
+                        if (row.id === source.id) {
                           await dbx.records.update({ id: related.id }, { revision: 2 });
+                        }
                       },
                     },
                   ],
@@ -2931,14 +3185,23 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
             true,
           );
-          const { jobId } = await instance!.jobs.start("parent", {}, { row: { id: source.id } });
-          await status(jobId, "succeeded");
+          const { jobId } = await instance!.jobs.start(
+            "parent",
+            {},
+            { row: { id: source.id }, userId: aliceId },
+          );
+          assert.equal((await status(jobId, "succeeded")).user_id, aliceId);
           await eventually(
             async () => !!(await instance!.db.records.findOne({ id: related.id }))?.job_id,
           );
-          const relatedRow = await instance!.db.records.findOne({ id: related.id });
-          assert(relatedRow?.job_id);
-          assert.equal((await status(relatedRow.job_id, "succeeded")).output, related.id);
+          for (const { id } of [source, related]) {
+            const row = await instance!.db.records.findOne({ id });
+            assert(row?.job_id);
+            const child = await instance!.jobs.get(row.job_id);
+            assert.equal(child?.user_id, bobId);
+            assert.equal(child.initiated_by, aliceId);
+            assert.equal((await status(row.job_id, "succeeded")).output, id);
+          }
         } finally {
           await instance!.update({ jobs: options.jobs, tableHooks: options.tableHooks }, true);
         }
@@ -3014,7 +3277,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             await worker.jobs.stop();
             const { jobId } = await instance!.jobs.start("parent", {}, { row: { id: row.id } });
             /* Run the parent through its normal claim and completion, without a delivery tick. */
-            const claimed = await claimJob(worker, "parent", 1);
+            const claimed = await claimJob(worker, "parent");
             assert(claimed);
             await runJob(worker, claimed, new AbortController(), () => false);
             const parent = await status(jobId, "succeeded");
@@ -3171,10 +3434,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal((await instance!.db.records.findOne({ id: row.id }))!.job_id, jobId);
 
             /* Published controls also work when all automatic row triggers are disabled. */
-            const alice = await instance!.getClientDBHandlers({ userId: "alice" }, undefined);
+            const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
             const { row: controlledRow } = await insert({
               mode: "block",
-              owner: "alice",
+              owner: aliceId,
             });
             const controlInput = { row: { id: controlledRow.id } };
             const controlled = (await alice.clientMethods.controlRecord!.run({
@@ -3250,7 +3513,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             run: async ({ row, run, progress }) => {
               assert.equal(row, undefined);
               assert.deepEqual(getExecution().invocations, [
-                { type: "function", id: run.id, functionName: "schedule", relatedRecords: [] },
+                {
+                  type: "function",
+                  id: run.id,
+                  functionName: "schedule",
+                  runAs: null,
+                  relatedRecords: [],
+                },
               ]);
               scheduled.push(run.id);
               await progress(1, 1);
@@ -3273,11 +3542,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             occurrences.length,
           );
           assert.equal(
-            await instance!.jobs.get(occurrences[0]!.id, { userId: "alice" }),
+            await instance!.jobs.get(occurrences[0]!.id, { userId: aliceId }),
             undefined,
           );
           assert.equal(
-            (await instance!.jobs.get(occurrences[0]!.id, { userId: "admin" }))!.id,
+            (await instance!.jobs.get(occurrences[0]!.id, { userId: adminId }))!.id,
             occurrences[0]!.id,
           );
           const schedule = parseCronSchedule({
@@ -3321,6 +3590,8 @@ type JobTestSchema = {
     insertColumns: JobInsertRecord & { child_name?: string | null };
   };
 };
+
+const withoutTimestamp = (line: string | null | undefined) => line?.slice(line.indexOf(" ") + 1);
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const eventually = async (check: () => boolean | Promise<boolean>) => {

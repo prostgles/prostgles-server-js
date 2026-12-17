@@ -4,10 +4,12 @@ import { test } from "node:test";
 import type { Pool } from "pg";
 import { as, ParameterizedQuery, PreparedStatement } from "pg-promise";
 import {
+  AUDIT_INVOCATION_JOIN_NAME,
   createProstgles,
   defineFunction,
   type ExecutionContext,
   type AuditTableRow,
+  type InvocationAuditRow,
   type InitResult,
   type ProstglesInitOptions,
 } from "prostgles-server";
@@ -18,10 +20,18 @@ import { checkGeneratedTypes } from "./checkGeneratedTypes";
 export const testExecutionContext = async (db: DB) => {
   await test("execution context follows functions, hooks and deferred transaction callbacks", async () => {
     const schema = `execution_${randomUUID().replaceAll("-", "")}`;
+    const aliceId = randomUUID();
+    const bobId = randomUUID();
     const records = "records";
     const events = "events";
     const noKey = "no_key";
     const auditTable = "execution_history";
+    const invocationsTableName = "invocation_history";
+    const readInvocations = (runId: string) =>
+      db.any<InvocationAuditRow>(
+        `SELECT * FROM ${schema}.${invocationsTableName} WHERE run_id = $1 ORDER BY id`,
+        [runId],
+      );
     const escapedFunctionName = "raw comment: */\r\n雪😀";
     const readHistory = () =>
       db.any<AuditTableRow>(`SELECT * FROM ${schema}.${auditTable} ORDER BY id`);
@@ -64,10 +74,10 @@ export const testExecutionContext = async (db: DB) => {
         transactions: true,
         publish: "*" as const,
         publishRawSQL: ({ user }: { user?: { id: string } }) =>
-          Promise.resolve(publishRawSQL && user?.id === "alice"),
+          Promise.resolve(publishRawSQL && user?.id === aliceId),
         auth: {
           getUser: () => undefined,
-          findUser: () => ({ id: "alice", type: "default" }),
+          findUser: () => ({ id: aliceId, type: "default" }),
         },
         onReady: () => {},
       };
@@ -95,13 +105,13 @@ export const testExecutionContext = async (db: DB) => {
         },
       });
       /* A running execution permits raw SQL when audit is disabled, but expires with its root. */
-      const nonAuditedClient = await other.getClientDBHandlers({ userId: "alice" }, undefined);
+      const nonAuditedClient = await other.getClientDBHandlers({ userId: aliceId }, undefined);
       const nonAuditedWorkflow = nonAuditedClient.clientMethods.workflow!.run();
       const nonAuditedExecution = await nonAuditedWorkflowStarted.promise;
       let nonAuditedProxy: typeof nonAuditedClient;
       try {
         nonAuditedProxy = await other.getClientDBHandlers(
-          { userId: "alice", runId: nonAuditedExecution.runId },
+          { userId: aliceId, runId: nonAuditedExecution.runId },
           { allowSql: true },
         );
         assert.equal(nonAuditedProxy.clientSchema.rawSQL, true);
@@ -114,16 +124,17 @@ export const testExecutionContext = async (db: DB) => {
         await nonAuditedWorkflow;
       }
       await assert.rejects(nonAuditedProxy.clientSql("SELECT 1"), /is not running/);
+      const audit = {
+        tableName: auditTable,
+        tables: { [events]: 1, [noKey]: { idColumns: ["value"] } },
+      } satisfies ProstglesInitOptions["audit"];
       const created = await createProstgles()<{ capture: typeof capture }>({
         ...options,
-        audit: {
-          tableName: auditTable,
-          tables: { [events]: 1, [noKey]: { idColumns: ["value"] } },
-        },
+        audit: { ...audit, invocationsTableName },
         auth: {
           getUser: () => undefined,
           findUser: (filter) => ({
-            id: "id" in filter && typeof filter.id === "string" ? filter.id : "alice",
+            id: "id" in filter && typeof filter.id === "string" ? filter.id : aliceId,
             type: "default",
           }),
         },
@@ -355,7 +366,7 @@ export const testExecutionContext = async (db: DB) => {
                   );
                   assert.equal(readExecution(), execution);
                   const otherHandlers = await other!.getClientDBHandlers(
-                    { userId: "alice" },
+                    { userId: aliceId },
                     undefined,
                   );
                   const otherExecution =
@@ -384,8 +395,12 @@ export const testExecutionContext = async (db: DB) => {
       });
       await assert.rejects(created.sql("SELECT 1 +"), { code: "42601", position: "11" });
       const dbo = created.db as unknown as DBHandlerServerInternal;
-      const alice = await created.getClientDBHandlers({ userId: "alice" }, undefined);
-      const bob = await created.getClientDBHandlers({ userId: "bob" }, undefined);
+      const alice = await created.getClientDBHandlers({ userId: aliceId }, undefined);
+      const bob = await created.getClientDBHandlers({ userId: bobId }, undefined);
+      const wildcardHistory = bob.clientDb[invocationsTableName]!;
+      assert.equal(wildcardHistory.insert, undefined);
+      assert.equal(wildcardHistory.update, undefined);
+      assert.equal(wildcardHistory.delete, undefined);
       /* The no_key lookup matches before the plain string, so the invocation includes its row reference. */
       const lookupExecution = (await alice.clientMethods.readLookup!.run({
         lookup: "keyless",
@@ -393,6 +408,33 @@ export const testExecutionContext = async (db: DB) => {
       assert.deepEqual(getFunctionInvocation(lookupExecution.invocations[0]).relatedRecords, [
         { argName: "lookup", tableName: noKey, rowPart: { value: "keyless" } },
       ]);
+      /* A read-only function leaves two events and no row history or input payload. */
+      const lookupEvents = await readInvocations(lookupExecution.runId);
+      assert.equal(await wildcardHistory.count!({ run_id: lookupExecution.runId }), 2);
+      assert.deepEqual(
+        lookupEvents.map(({ event }) => event),
+        ["started", "succeeded"],
+      );
+      for (const { id, created_at, event: _event, ...metadata } of lookupEvents) {
+        assert(id && created_at);
+        assert.deepEqual(metadata, {
+          run_id: lookupExecution.runId,
+          invocation_id: lookupExecution.invocations[0]!.id,
+          parent_invocation_id: null,
+          name: "readLookup",
+          initiated_by: aliceId,
+          run_as: aliceId,
+          job_id: null,
+        });
+      }
+      assert.deepEqual(await readHistory(), []);
+      for (const action of ["UPDATE", "DELETE FROM", "TRUNCATE"]) {
+        const update = action === "UPDATE" ? " SET name = 'tampered'" : "";
+        await assert.rejects(
+          db.none(`${action} ${schema}.${invocationsTableName}${update}`),
+          /Audit protection/,
+        );
+      }
       /* The records lookup rejects this column, so the invocation references only the no_key row. */
       const row = { value: "keyless" };
       const rowExecution = (await alice.clientMethods.readLookup!.run({ row })) as ExecutionContext;
@@ -407,17 +449,8 @@ export const testExecutionContext = async (db: DB) => {
         alice.clientMethods.readLookup!.run({ tenantRow: { id: 2 } }),
         /Context property "tenant" not found/,
       );
-      checkGeneratedTypes(
-        (await created.getTSSchema()).tsSchema,
-        `
-        declare const read: GeneratedFunctionSchema["readLookup"];
-        read({ id: 1 });
-        read({ lookup: "keyless" });
-        const mixed = { id: 1, lookup: "keyless" };
-        /* @ts-expect-error Mixing keys from different input variants is invalid. */
-        read(mixed);
-      `,
-      );
+      /* Only the three calls that reached the function body started an invocation. */
+      assert.equal(await wildcardHistory.count!({ name: "readLookup", event: "started" }), 3);
       /* The proxy commits its writes independently of the workflow's transaction. */
       const workflow = alice.clientMethods.workflow!.run();
       const parent = await Promise.race([
@@ -426,15 +459,15 @@ export const testExecutionContext = async (db: DB) => {
           throw new Error("Workflow finished before the proxy request");
         }),
       ]);
-      const request = { userId: "alice", runId: parent.runId };
+      const request = { userId: aliceId, runId: parent.runId };
       let proxy: typeof alice;
       try {
         assert.equal(readExecution(), undefined);
         await assert.rejects(created.getClientDBHandlers(request, undefined), /raw SQL/);
         await assert.rejects(created.getClientDBHandlers(request, { allowSql: true }), /raw SQL/);
         await assert.rejects(
-          created.getClientDBHandlers({ ...request, userId: "bob" }, undefined),
-          /was not initiated by this user/,
+          created.getClientDBHandlers({ ...request, userId: bobId }, undefined),
+          /not available to this user/,
         );
         await assert.rejects(other.getClientDBHandlers(request, undefined), /is not running/);
         for (const runId of ["", randomUUID()]) {
@@ -480,8 +513,14 @@ export const testExecutionContext = async (db: DB) => {
       for (const entry of proxyHistory) {
         assert.deepEqual(entry.execution_context, {
           runId: parent.runId,
+          initiatedBy: request.userId,
           invocations: [
-            { type: "function", id: parent.invocations[0]!.id, functionName: "workflow" },
+            {
+              type: "function",
+              id: parent.invocations[0]!.id,
+              functionName: "workflow",
+              runAs: null,
+            },
           ],
         });
         assert.equal(entry.actor?.id, request.userId);
@@ -512,7 +551,7 @@ export const testExecutionContext = async (db: DB) => {
       assert.notEqual(results[0]!.execution.runId, results[1]!.execution.runId);
       assert.deepEqual(
         results.map(({ execution }) => execution.user!.id),
-        ["alice", "bob"],
+        [aliceId, bobId],
       );
       assert.equal(readExecution(), undefined);
       for (const { execution, row } of results) {
@@ -524,19 +563,52 @@ export const testExecutionContext = async (db: DB) => {
           type: "function",
           id: execution.invocations[0]!.id,
           functionName: "outer",
+          runAs: null,
         };
-        assert.deepEqual(
-          runHistory.find(({ table_name }) => table_name === events)?.execution_context,
-          { runId: execution.runId, invocations: [outerInvocation] },
-        );
+        const root = { runId: execution.runId, initiatedBy: execution.user!.id };
+        const parentWrite = runHistory.find(({ table_name }) => table_name === events);
+        assert(parentWrite);
+        assert.deepEqual(parentWrite.execution_context, {
+          ...root,
+          invocations: [outerInvocation],
+        });
         const child = observed.find(
           (item) => item.phase === "child" && item.execution.runId === execution.runId,
         )!.execution;
+        const calls = await readInvocations(execution.runId);
+        assert.deepEqual(
+          calls.map(({ name, event, parent_invocation_id }) => [name, event, parent_invocation_id]),
+          [
+            ["outer", "started", null],
+            ["child", "started", outerInvocation.id],
+            ["child", "succeeded", outerInvocation.id],
+            ["outer", "succeeded", null],
+          ],
+        );
+        /* A child write links to both calls. A direct parent write only links to the parent. */
+        const changes = await created.db[auditTable]!.find!(
+          { id: { $in: [runHistory[0]!.id, parentWrite.id] } },
+          {
+            orderBy: { id: 1 },
+            select: {
+              calls: {
+                $leftJoin: [{ table: invocationsTableName, on: AUDIT_INVOCATION_JOIN_NAME }],
+                filter: { event: "started" },
+                orderBy: { id: 1 },
+                select: { name: 1 },
+              },
+            },
+          },
+        );
+        assert.deepEqual(changes, [
+          { calls: [{ name: "outer" }, { name: "child" }] },
+          { calls: [{ name: "outer" }] },
+        ]);
         assert.deepEqual(runHistory[0]!.execution_context, {
-          runId: execution.runId,
+          ...root,
           invocations: [
             outerInvocation,
-            { type: "function", id: child.invocations[1]!.id, functionName: "child" },
+            { type: "function", id: child.invocations[1]!.id, functionName: "child", runAs: null },
           ],
         });
         /* Raw writes keep the child ancestry across connections, query modes and savepoints. */
@@ -558,7 +630,7 @@ export const testExecutionContext = async (db: DB) => {
           runHistory.find(
             ({ new_row }) => new_row?.value === `raw after hooks:${execution.user?.id}`,
           )?.execution_context,
-          { runId: execution.runId, invocations: [outerInvocation] },
+          { ...root, invocations: [outerInvocation] },
         );
         assert.deepEqual(getFunctionInvocation(execution.invocations[0]).relatedRecords, [
           { argName: "rows", tableName: records, rowPart: { tenant: 1, id: 2, slug: "first" } },
@@ -593,7 +665,7 @@ export const testExecutionContext = async (db: DB) => {
           assert.deepEqual(
             runHistory.find(({ new_row }) => new_row?.value === value)?.execution_context,
             {
-              runId: execution.runId,
+              ...root,
               invocations: [
                 outerInvocation,
                 {
@@ -639,7 +711,7 @@ export const testExecutionContext = async (db: DB) => {
       rawTransaction = undefined;
       const deferred = observed.find(({ phase }) => phase === "afterCommit")!.execution;
       assert.equal(getFunctionInvocation(deferred.invocations[0]).functionName, "outer");
-      assert.equal(deferred.user!.id, "alice");
+      assert.equal(deferred.user!.id, aliceId);
 
       observed.length = 0;
       await assert.rejects(
@@ -654,6 +726,15 @@ export const testExecutionContext = async (db: DB) => {
       rawTransaction = undefined;
       assert(!observed.some(({ phase }) => phase === "afterCommit" || phase === "commit"));
       const rolledBack = observed.find(({ phase }) => phase === "rollback")!.execution;
+      assert.deepEqual(
+        (await readInvocations(rolledBack.runId)).map(({ name, event }) => [name, event]),
+        [
+          ["outer", "started"],
+          ["child", "started"],
+          ["child", "succeeded"],
+          ["outer", "failed"],
+        ],
+      );
       assert(
         !(await readHistory()).some(
           ({ execution_context }) => execution_context?.runId === rolledBack.runId,
@@ -664,7 +745,7 @@ export const testExecutionContext = async (db: DB) => {
 
       observed.length = 0;
       await bob.clientDb[events]!.update!({ id: results[0]!.row.id }, { value: "updated" });
-      assert(observed.every(({ execution }) => execution.user?.id === "bob"));
+      assert(observed.every(({ execution }) => execution.user?.id === bobId));
       assert(
         observed.every(({ execution }) =>
           execution.invocations.every(({ type }) => type === "trigger"),
@@ -730,11 +811,13 @@ export const testExecutionContext = async (db: DB) => {
       ]!.run()) as ExecutionContext;
       assert.deepEqual((await readHistory()).at(-1)!.execution_context, {
         runId: escapedExecution.runId,
+        initiatedBy: aliceId,
         invocations: [
           {
             type: "function",
             id: escapedExecution.invocations[0]!.id,
             functionName: escapedFunctionName,
+            runAs: null,
           },
         ],
       });
@@ -742,6 +825,50 @@ export const testExecutionContext = async (db: DB) => {
         `SELECT execution_context IS NULL AS unattributed FROM ${schema}.${auditTable} WHERE new_row->>'value' = 'named outside execution'`,
       );
       assert.equal(unattributed, true);
+      /* Publishing an audited table does not grant access to invocation history. */
+      await created.update({
+        publish: [
+          { name: "ReaderSchema", userTypes: ["default"], publish: { [events]: { select: "*" } } },
+          {
+            name: "AuditorSchema",
+            userTypes: ["admin"],
+            publish: { [invocationsTableName]: { select: "*" } },
+          },
+        ],
+      });
+      checkGeneratedTypes(
+        (await created.getTSSchema()).tsSchema,
+        `
+        /* @ts-expect-error Readers have no invocation history rule. */
+        type HiddenCalls = ReaderSchema["${invocationsTableName}"];
+        declare const calls: AuditorSchema["${invocationsTableName}"];
+        const readOnly: never = calls.insertColumns;
+        declare const read: GeneratedFunctionSchema["readLookup"];
+        read({ id: 1 });
+        read({ lookup: "keyless" });
+        const mixed = { id: 1, lookup: "keyless" };
+        /* @ts-expect-error Mixing keys from different input variants is invalid. */
+        read(mixed);
+      `,
+      );
+      const denied = await created.getClientDBHandlers({ userId: aliceId }, undefined);
+      assert.equal(denied.clientDb[invocationsTableName], undefined);
+      await assert.rejects(wildcardHistory.find!(), {
+        message: /disallowed table/,
+      });
+      /* Switch invocation history at runtime, then disable it while retaining row auditing. */
+      const newHistory = "new_history";
+      await created.update({ audit: { ...audit, invocationsTableName: newHistory } });
+      const updated = await created.getClientDBHandlers({ userId: aliceId }, undefined);
+      await updated.clientMethods.readExecution!.run();
+      assert.deepEqual(await readInvocations(lookupExecution.runId), lookupEvents);
+      await created.update({ audit });
+      const rowAuditOnly = await created.getClientDBHandlers({ userId: aliceId }, undefined);
+      await rowAuditOnly.clientMethods.readExecution!.run();
+      assert.deepEqual(await db.any(`SELECT event FROM ${schema}.${newHistory} ORDER BY id`), [
+        { event: "started" },
+        { event: "succeeded" },
+      ]);
     } finally {
       await instance?.destroy();
       await other?.destroy();

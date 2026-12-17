@@ -67,6 +67,7 @@ import type { getAdminClient } from "./DboBuilder/runSql/getAdminClient";
 import type { TableHandler } from "./DboBuilder/TableHandler/TableHandler";
 import { dirname } from "path";
 import { parseAuditConfig } from "./Audit/parseAuditConfig";
+import { auditFunctionInvocation } from "./Audit/auditFunctionInvocation";
 import { getMergedTableConfig } from "./TableConfig/getMergedTableConfig";
 import type { DBHandlerServer } from "./DBSchemaBuilder/DBSchemaBuilder";
 import { JobManager } from "./Jobs/JobManager";
@@ -263,21 +264,24 @@ export class Prostgles {
 
   context: unknown;
   readonly executionStorage = new AsyncLocalStorage<ExecutionContext | undefined>();
-  private readonly runningExecutions = new Map<string, ExecutionContext>();
+  private readonly runningExecutions = new Map<
+    string,
+    { execution: ExecutionContext; signal: AbortSignal | undefined }
+  >();
   getExecution = () => this.executionStorage.getStore();
   getRunningExecution = (runId: string, userId: string): ExecutionContext => {
     this.checkNotDestroyed();
     if (this.getExecution()) {
       throw new Error("Cannot use a runId inside an existing execution context");
     }
-    const execution = this.runningExecutions.get(runId);
-    if (!execution) {
+    const running = this.runningExecutions.get(runId);
+    if (!running || running.signal?.aborted) {
       throw new Error(`Execution ${JSON.stringify(runId)} is not running`);
     }
-    if (execution.user?.id !== userId) {
-      throw new Error(`Execution ${JSON.stringify(runId)} was not initiated by this user`);
+    if (running.execution.user?.id !== userId) {
+      throw new Error(`Execution ${JSON.stringify(runId)} is not available to this user`);
     }
-    return execution;
+    return running.execution;
   };
   runWithExecution = <T>(execution: ExecutionContext | undefined, callback: () => T): T =>
     this.executionStorage.run(execution, callback);
@@ -294,18 +298,26 @@ export class Prostgles {
     }
   };
 
-  /** Only a root function or job can be addressed by runId from another request. */
-  runFunctionExecution = async <T>(execution: ExecutionContext, callback: () => T) => {
-    const { runId } = execution;
-    const shouldRegisterExecution = Boolean(execution.user) && this.getExecution()?.runId !== runId;
-    if (!shouldRegisterExecution) {
-      return this.runWithExecution(execution, callback);
-    }
-    this.runningExecutions.set(runId, execution);
+  /** Nested function calls inherit the active execution without replacing its registration. */
+  runFunctionExecution = <T>(execution: ExecutionContext, callback: () => T) =>
+    auditFunctionInvocation(this, execution, () => {
+      const { runId } = execution;
+      if (!execution.user || this.getExecution()?.runId === runId) {
+        return this.runWithExecution(execution, callback);
+      }
+      return this.runRegisteredExecution(execution, callback, undefined);
+    });
+  runRegisteredExecution = async <T>(
+    execution: ExecutionContext,
+    callback: () => T,
+    signal: AbortSignal | undefined,
+  ) => {
+    signal?.throwIfAborted();
+    this.runningExecutions.set(execution.runId, { execution, signal });
     try {
       return await this.runWithExecution(execution, callback);
     } finally {
-      this.runningExecutions.delete(runId);
+      this.runningExecutions.delete(execution.runId);
     }
   };
   destroyExecutionContext = () => {

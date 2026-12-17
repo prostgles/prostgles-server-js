@@ -1,19 +1,20 @@
 import type { Prostgles } from "../Prostgles";
 import { createExecutionContext } from "../ExecutionContext";
-import { getJobDefinition } from "./getJobDefinition";
+import type { ClaimedJob } from "./claimJob";
 import { getJobContext } from "./getJobContext";
 import type { JobContext, JobRecord, JobValue, ParamsSchema } from "./JobTypes";
 import { assertJobValue, jobError, PermanentJobError } from "./jobUtils";
 
 export const runJob = async (
   prostgles: Prostgles,
-  job: Extract<JobRecord, { status: "running" }>,
+  job: ClaimedJob,
   controller: AbortController,
   stopping: () => boolean,
 ) => {
   const db = prostgles.db;
   if (!db) throw new Error("Database is not initialized");
   const tableSQL = prostgles.jobs.tableSQL;
+  const { definition } = job;
   const claim = { jobId: job.id, leaseToken: job.lease_token };
   const owned =
     "id = ${jobId} AND lease_token = ${leaseToken} AND status = 'running' AND locked_until > clock_timestamp()";
@@ -58,7 +59,6 @@ export const runJob = async (
   let output: JobValue = null;
   try {
     controller.signal.throwIfAborted();
-    const definition = getJobDefinition(prostgles.opts.jobs, job.job_name);
     if (definition.timeoutMs) {
       timeout = setTimeout(
         () => controller.abort(new Error("Job timed out")),
@@ -66,40 +66,63 @@ export const runJob = async (
       );
       timeout.unref();
     }
-    const context = await getJobContext(prostgles, definition, job.user_id ?? undefined);
+    const context = await getJobContext(prostgles, job);
     const row =
       definition.trigger.type === "row" ?
         await context.dbo[definition.trigger.table]?.findOne?.(job.target_row_pkey)
       : undefined;
-    if (definition.trigger.type === "row" && !row)
+    if (definition.trigger.type === "row" && !row) {
       throw new PermanentJobError("Job row is missing or not permitted");
+    }
     const progress = async (done: number, total: number, message?: string | null) => {
-      if (
-        !Number.isFinite(done) ||
-        done < 0 ||
-        !Number.isFinite(total) ||
-        total < 0 ||
-        done > total
-      ) {
-        throw new Error(
-          "Invalid job progress. Expecting 0 <= done <= total and total must be finite.",
-        );
-      }
       await write(
         "progress_numeric = ${progress:json}" +
           (message === undefined ? "" : ", progress_message = ${message}"),
-        { progress: { done, total }, message },
+        { progress: validateProgress({ done, total }), message },
+      );
+    };
+    const isRetry = job.attempts > 1;
+    const appendLog = async (
+      messages: readonly string[],
+      milestone?: { message: string; progress: JobRecord["progress_numeric"] | undefined },
+    ) => {
+      if (!messages.length) {
+        return;
+      }
+      const timestamp = new Date().toISOString();
+      const prefix = isRetry ? `${timestamp} [attempt ${job.attempts}]` : timestamp;
+      const entries = messages.slice(-maxJobLogEntries).map((line) => {
+        const text =
+          line.length > maxJobLogMessageLength ?
+            `${line.slice(0, maxJobLogMessageLength - 1)}…`
+          : line;
+        return `${prefix} ${text.replaceAll("\0", "\uFFFD")}`;
+      });
+      /* Keep only the tail that fits alongside this batch, in the same lease-checked update. */
+      await write(
+        "logs = logs[cardinality(logs) - ${keep} + 1:] || ${entries}::text[]" +
+          (milestone ? ", progress_message = ${message}" : "") +
+          (milestone?.progress ? ", progress_numeric = ${progress:json}" : ""),
+        {
+          keep: maxJobLogEntries - entries.length,
+          entries,
+          message: milestone?.message,
+          progress: milestone?.progress && validateProgress(milestone.progress),
+        },
       );
     };
     const jobContext: JobContext<void, string | undefined, ParamsSchema, unknown> = {
       ...context,
       row,
       params: job.params,
-      run: { id: job.id, attempt: job.attempts, reason: job.attempts > 1 ? "retry" : job.reason },
+      run: { id: job.id, attempt: job.attempts, reason: isRetry ? "retry" : job.reason },
       signal: controller.signal,
       progress,
       progressWithMessage: progress,
       progressMessage: (message) => write("progress_message = ${message}", { message }),
+      log: (message) => appendLog(typeof message === "string" ? [message] : message),
+      logProgress: (message, progress) => appendLog([message], { message, progress }),
+      warn: (message) => write("warnings = array_append(warnings, ${message})", { message }),
       checkpoint: {
         get: async <C>() => {
           controller.signal.throwIfAborted();
@@ -120,19 +143,19 @@ export const runJob = async (
       },
     };
     controller.signal.throwIfAborted();
-    const result = await prostgles.runFunctionExecution(
+    const result = await prostgles.runRegisteredExecution(
       {
-        ...createExecutionContext(undefined),
+        ...createExecutionContext(undefined, context.user, job.initiated_by),
         job: {
           id: job.id,
           name: job.job_name,
         },
-        user: context.user,
         invocations: [
           {
             type: "function",
             id: job.id,
             functionName: job.job_name,
+            runAs: job.run_as,
             relatedRecords:
               definition.trigger.type === "row" ?
                 [
@@ -147,6 +170,7 @@ export const runJob = async (
         ],
       },
       () => definition.run(jobContext),
+      controller.signal,
     );
     controller.signal.throwIfAborted();
     if (result !== undefined) {
@@ -237,4 +261,14 @@ export const runJob = async (
     if (failure) throw error;
     await finishJob({ error }, null);
   }
+};
+
+export const maxJobLogEntries = 2_000;
+export const maxJobLogMessageLength = 8_000;
+
+const validateProgress = ({ done, total }: NonNullable<JobRecord["progress_numeric"]>) => {
+  if (!Number.isFinite(done) || done < 0 || !Number.isFinite(total) || total < 0 || done > total) {
+    throw new Error("Invalid job progress. Expecting 0 <= done <= total and total must be finite.");
+  }
+  return { done, total };
 };

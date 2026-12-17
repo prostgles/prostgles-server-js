@@ -346,7 +346,7 @@ export class DboBuilder {
     this.tableTsDefinitions = getDBGeneratedSchema({
       config: this.prostgles.mergedTableConfig.tableConfig,
       fileTableName: this.prostgles.opts.fileTable?.tableName,
-      auditTableName: this.prostgles.opts.audit?.tableName,
+      audit: this.prostgles.opts.audit,
       tablesOrViews,
       skipChecks: this.prostgles.preparingTableConfig,
     });
@@ -383,7 +383,7 @@ export class DboBuilder {
       const tableTsDefinitions = getDBGeneratedSchema({
         config: this.prostgles.mergedTableConfig.tableConfig,
         fileTableName: this.prostgles.opts.fileTable?.tableName,
-        auditTableName: this.prostgles.opts.audit?.tableName,
+        audit: this.prostgles.opts.audit,
         clientSchemas,
         tablesOrViews: [
           ...tablesOrViews,
@@ -466,7 +466,8 @@ export class DboBuilder {
             tableOrViewInfo: tov,
             dboBuilder: this,
             tx: { t, dbTX },
-            hooks: tableHooks && Object.hasOwn(tableHooks, tov.name) ? tableHooks[tov.name] : undefined,
+            hooks:
+              tableHooks && Object.hasOwn(tableHooks, tov.name) ? tableHooks[tov.name] : undefined,
             joinPaths: this.shortestJoinPaths,
           });
         });

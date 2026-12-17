@@ -3,9 +3,8 @@ import { randomUUID } from "node:crypto";
 import { withPreparedJob } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { enqueueJob } from "./enqueueJob";
-import { getJobDefinition } from "./getJobDefinition";
 import { getJobParams } from "./getJobParams";
-import type { JobRecord, JobTransaction, ManualJobControlOptions } from "./JobTypes";
+import type { JobRecord, JobTransaction, ManualJobControlOptions, ParamsSchema } from "./JobTypes";
 import { assertJobControlStatus } from "./jobUtils";
 
 export const controlManualJob = async <S>(
@@ -13,6 +12,7 @@ export const controlManualJob = async <S>(
   transaction: JobTransaction,
   name: string,
   options: ManualJobControlOptions<S>,
+  paramsSchema: ParamsSchema | undefined,
 ) => {
   const { jobId, operation, run } = options;
   const transactionJobs = prostgles.jobs.api.withTransaction(transaction.dbx);
@@ -33,14 +33,11 @@ export const controlManualJob = async <S>(
   } else if (operation !== "startOrRetry") {
     throw new Error("Job ID is required");
   }
-  const definition = getJobDefinition(prostgles.opts.jobs, name);
+  const input = { ...job?.params, ...options.params };
   const params =
-    operation === "cancel" ?
-      (job?.params ?? {})
-    : await getJobParams(prostgles, definition.params, {
-        ...job?.params,
-        ...options.params,
-      });
+    operation === "cancel" ? (job?.params ?? {})
+    : run ? await getJobParams(prostgles, paramsSchema, input)
+    : input;
   const prepare = async () =>
     run?.({
       job,

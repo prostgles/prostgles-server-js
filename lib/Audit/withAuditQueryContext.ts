@@ -18,10 +18,11 @@ export const withAuditQueryContext = (prostgles: Prostgles, query: PgQueryInput)
     execution ?
       {
         runId: execution.runId,
+        initiatedBy: execution.initiatedBy,
         job: execution.job,
         invocations: execution.invocations.map((invocation) => {
           if (invocation.type === "function") {
-            return pickKeys(invocation, ["type", "id", "functionName"]);
+            return pickKeys(invocation, ["type", "id", "functionName", "runAs"]);
           }
           if (invocation.type === "jobControl") {
             return pickKeys(invocation, ["type", "id", "jobName", "operation", "tableName"]);

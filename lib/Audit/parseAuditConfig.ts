@@ -3,6 +3,7 @@ import type { Prostgles } from "../Prostgles";
 import type { ResolvedAuditConfig } from "./AuditTypes";
 import { createIdentifierMap, isArray } from "../utils/utils";
 import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
+import { isAuditTable } from "./AuditTable";
 
 /** Resolve audit targets and column defaults against the completed schema. */
 export const parseAuditConfig = (
@@ -12,9 +13,6 @@ export const parseAuditConfig = (
   const { audit } = prgl.opts;
   if (!audit) return undefined;
 
-  if (!tables.some((t) => t.name === audit.tableName)) {
-    throw new Error(`Audit table name must exactly match a schema table name: ${audit.tableName}`);
-  }
   const result: ResolvedAuditConfig["tables"] = createIdentifierMap();
 
   const entries = getEntries(audit.tables ?? {}).filter(([, value]) => value !== undefined);
@@ -35,7 +33,7 @@ export const parseAuditConfig = (
     const entry = entries.find(([name]) => name === table.name);
     if (entries.length && (exclusion ? entry?.[1] === 0 : !entry)) continue;
 
-    const isHistory = table.name === audit.tableName;
+    const isHistory = isAuditTable(audit, table.name);
     const eligible = !isHistory && !table.is_view && !table.isHyperTable;
     if (!eligible) {
       if (entry && entry[1] !== 0) {

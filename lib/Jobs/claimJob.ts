@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Prostgles } from "../Prostgles";
 import type { JobRecord } from "./JobTypes";
+import { getJobDefinition } from "./getJobDefinition";
 import { getJobTableHandler } from "./getJobTableHandler";
 
-export const claimJob = async (prostgles: Prostgles, name: string, concurrency: number) => {
+export type ClaimedJob = NonNullable<Awaited<ReturnType<typeof claimJob>>>;
+
+export const claimJob = async (prostgles: Prostgles, name: string) => {
   const tableSQL = prostgles.jobs.tableSQL;
   return prostgles.dboBuilder.getTX(async (dbx, t) => {
     const jobs = getJobTableHandler(prostgles, { dbx, t });
@@ -50,8 +53,11 @@ export const claimJob = async (prostgles: Prostgles, name: string, concurrency: 
       }
     }
     const count = await jobs.count({ job_name: name, status: "running" });
+    const definition = getJobDefinition(prostgles.opts.jobs, name);
+    const concurrency = definition.concurrency ?? 1;
     if (+count >= concurrency) return;
-    return t.oneOrNone<Extract<JobRecord, { status: "running" }>>(
+    const { runAs } = definition;
+    const claimed = await t.oneOrNone<Extract<JobRecord, { status: "running" }>>(
       `
       WITH next_job AS (
         SELECT j.id FROM ${tableSQL} j
@@ -66,11 +72,21 @@ export const claimJob = async (prostgles: Prostgles, name: string, concurrency: 
         ORDER BY j.created_at, j.id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE ${tableSQL} j SET status = 'running', attempts = attempts + 1,
-        started_at = clock_timestamp(),
+        started_at = clock_timestamp(), warnings = NULL,
+        run_as = CASE WHEN \${runAsCaller} THEN j.user_id ELSE \${fixedUserId} END,
         lease_token = \${leaseToken}, locked_until = clock_timestamp() + interval '30 seconds'
       FROM next_job WHERE j.id = next_job.id RETURNING j.*
     `,
-      { jobName: name, leaseToken: randomUUID() },
+      {
+        jobName: name,
+        leaseToken: randomUUID(),
+        runAsCaller: runAs === "user",
+        fixedUserId: typeof runAs === "object" ? runAs.userId : null,
+      },
     );
+    if (!claimed) {
+      return;
+    }
+    return { ...claimed, definition };
   });
 };

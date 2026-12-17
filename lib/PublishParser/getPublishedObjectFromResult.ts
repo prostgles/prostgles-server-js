@@ -5,10 +5,9 @@ import {
   getProperty,
   isObject,
   pickKeys,
-  type TableSchema,
 } from "prostgles-types";
 import { isArray } from "../utils/utils";
-import type { TableHandlers } from "../DboBuilder/DboBuilderTypes";
+import type { PublishParser } from "./PublishParser";
 import type {
   PublishContextValue,
   PublishedResult,
@@ -18,9 +17,8 @@ import type {
 
 export const getPublishedObjectFromResult = (
   publish: PublishedResult | undefined,
-  tablesOrViews: TableSchema[],
+  { tablesOrViews, dbo }: PublishParser,
   publishParams: PublishParams | undefined,
-  tableHandlers: TableHandlers,
   contextReplacementMode: "runtime" | "schemaGeneration" = "runtime",
 ): PublishObject => {
   if (!publish) return {};
@@ -55,7 +53,7 @@ export const getPublishedObjectFromResult = (
           ...(table.is_view ? pickKeys(allTableRules, ["select"]) : allTableRules),
         };
         // Apply restrictions before wildcard rules become explicit table rules.
-        const restrictions = tableHandlers[table.name]?.config?.publishRestrictions;
+        const restrictions = dbo[table.name]?.config?.publishRestrictions;
         for (const [command] of getObjectEntries(rules)) {
           if (restrictions?.[command] === false) delete rules[command];
         }

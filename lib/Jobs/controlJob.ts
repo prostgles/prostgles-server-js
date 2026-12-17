@@ -32,7 +32,7 @@ export const controlJob = async <S, Row extends AnyObject>(
   const { trigger } = definition;
   if (trigger.type === "manual") {
     if ("row" in options) throw new Error(`Manual job ${name} does not accept a row`);
-    return controlManualJob(prostgles, transaction, name, options);
+    return controlManualJob(prostgles, transaction, name, options, definition.params);
   }
   if (trigger.type !== "row" || !trigger.jobIdColumn) {
     throw new Error(`Job control requires a row job with jobIdColumn: ${name}`);

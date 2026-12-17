@@ -1,5 +1,9 @@
+import { as } from "pg-promise";
 import { jobTableSchema } from "prostgles-types";
 import type { TableDefinition } from "../TableConfig/TableConfigTypes";
+import { jobRetentionStatuses } from "./JobTypes";
+
+const retentionStatusesSQL = jobRetentionStatuses.map((status) => as.text(status)).join(", ");
 
 export const jobTableConfig = {
   ...jobTableSchema,
@@ -10,7 +14,7 @@ export const jobTableConfig = {
     child_jobs: { columns: "finished_at, id", where: "child_jobs IS NOT NULL" },
     retention: {
       columns: "job_name, status, finished_at, id",
-      where: "target_table IS NULL AND status IN ('succeeded', 'failed', 'cancelled')",
+      where: `target_table IS NULL AND status IN (${retentionStatusesSQL})`,
     },
   },
 } as const satisfies TableDefinition;

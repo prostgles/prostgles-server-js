@@ -1,5 +1,7 @@
 import { fromEntries, isDefined, isEmpty, type TableSchema } from "prostgles-types";
 import type { TableConfig } from "../TableConfig/TableConfigTypes";
+import { isAuditTable } from "../Audit/AuditTable";
+import type { SchemaConfigAudit } from "../Audit/AuditTypes";
 import { escapeTSNames } from "../utils/utils";
 import { DB_GENERATED_NAMES } from "./constants";
 import {
@@ -19,14 +21,14 @@ export const getDBGeneratedSchema = ({
   tablesOrViews,
   clientSchemas,
   fileTableName,
-  auditTableName,
+  audit,
   skipChecks = false,
 }: {
   config: TableConfig | undefined;
   tablesOrViews: TableSchema[];
   clientSchemas?: ClientSchemaProfiles;
   fileTableName?: string;
-  auditTableName?: string;
+  audit?: SchemaConfigAudit;
   /** The initial DBO build precedes tableConfig migrations. */
   skipChecks?: boolean;
 }): string => {
@@ -93,7 +95,7 @@ export const getDBGeneratedSchema = ({
         )
         .join("")}
     }`
-    };${insertColumns ? `\n    ${insertColumns}` : ""}${tableOrView.name === auditTableName ? "\n    updateColumns: never;" : ""}
+    };${insertColumns ? `\n    ${insertColumns}` : ""}${isAuditTable(audit, tableOrView.name) ? "\n    updateColumns: never;" : ""}
     ${referencedByStr}
   };\n  `);
     });

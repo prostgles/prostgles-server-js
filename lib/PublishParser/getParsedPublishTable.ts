@@ -1,5 +1,4 @@
 import { getObjectEntries, isObject } from "prostgles-types";
-import { isAuditTable } from "../Audit/getAuditTableConfig";
 import type { TableHandler } from "../DboBuilder/TableHandler/TableHandler";
 import type { ViewHandler } from "../DboBuilder/ViewHandler/ViewHandler";
 import type { PublishParser, TableRequest } from "./PublishParser";
@@ -34,17 +33,6 @@ export async function getParsedPublishTable(
   const rawTableRule = publish[tableName];
   if (!rawTableRule || (isObject(rawTableRule) && Object.values(rawTableRule).every((v) => !v))) {
     return undefined;
-  }
-  const readOnlyTableType =
-    isAuditTable(this.prostgles, tableName) ? "Audit"
-    : this.prostgles.opts.jobs && tableName === this.prostgles.jobs.tableName ? "Jobs"
-    : undefined;
-  if (
-    readOnlyTableType &&
-    isObject(rawTableRule) &&
-    Object.entries(rawTableRule).some(([command, rule]) => command !== "select" && rule)
-  ) {
-    throw new Error(`${readOnlyTableType} table ${tableName} only supports select publish rules`);
   }
 
   /* Get view or table specific rules */

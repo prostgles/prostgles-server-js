@@ -286,7 +286,8 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
       if (tableColumnDefinition.fullQuery) await runQueries();
     }
 
-    if (this.prostgles.opts.jobs && this.prostgles.opts.audit?.tableName === tableName) {
+    const { jobs, audit } = this.prostgles.opts;
+    if (audit?.tableName === tableName && (jobs || audit.invocationsTableName)) {
       await db.none(`/* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */ ${CREATE_UUID_OR_NULL_SQL}`);
     }
     const indexQueries = await getIndexesQueries(db, tableName, tableConf);

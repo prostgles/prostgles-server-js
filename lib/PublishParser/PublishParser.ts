@@ -61,7 +61,7 @@ export class PublishParser {
     this.db = db;
     this.tablesOrViews = prostgles.dboBuilder.tablesOrViews ?? [];
     this.fileDerivedTables = getFileDerivedTables(prostgles);
-    this.parsedPublish = getParsedPublish(publish, this.tablesOrViews, dbo);
+    this.parsedPublish = getParsedPublish(publish, this);
   }
 
   async getPublishParams(
@@ -150,7 +150,7 @@ export class PublishParser {
           })();
 
           this.prostgles.checkNotDestroyed();
-          const parent = createExecutionContext(this.prostgles.getExecution());
+          const parent = createExecutionContext(this.prostgles.getExecution(), user);
           const relatedRecords = getFunctionRelatedRecords(inputFields, args);
           return this.prostgles
             .runFunctionExecution(
@@ -160,7 +160,13 @@ export class PublishParser {
                 clientReq,
                 invocations: [
                   ...parent.invocations,
-                  { type: "function", id: randomUUID(), functionName: name, relatedRecords },
+                  {
+                    type: "function",
+                    id: randomUUID(),
+                    functionName: name,
+                    runAs: method.unrestrictedDbAccess ? null : user.id,
+                    relatedRecords,
+                  },
                 ],
               },
               () => method.run(args, ctx),
@@ -199,13 +205,7 @@ export class PublishParser {
 
     if (!publishResult) return;
 
-    const publishedObject = getPublishedObjectFromResult(
-      publishResult,
-      this.prostgles.dboBuilder.tablesOrViews ?? [],
-      publishParams,
-      this.dbo,
-    );
-    return publishedObject;
+    return getPublishedObjectFromResult(publishResult, this, publishParams);
   }
 
   async getValidatedRequestRuleWusr(
@@ -401,16 +401,12 @@ export class PublishParser {
   getSchemaFromPublish = getSchemaFromPublish.bind(this);
 }
 
-const getParsedPublish = (
-  publish: Publish | undefined,
-  tablesOrViews: TableSchema[],
-  dbo: DBHandlerServerInternal,
-) => {
+const getParsedPublish = (publish: Publish | undefined, parser: PublishParser) => {
   if (!publish) return;
   return (
     isPublishProfiles(publish) ? validatePublishProfiles(publish)
     : typeof publish === "function" ? publish
-    : getPublishedObjectFromResult(publish, tablesOrViews, undefined, dbo)
+    : getPublishedObjectFromResult(publish, parser, undefined)
   );
 };
 

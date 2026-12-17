@@ -189,7 +189,7 @@ export const runClientRequest = async function (
   this.checkNotDestroyed();
   return this.runWithExecution(
     {
-      ...createExecutionContext(this.getExecution()),
+      ...createExecutionContext(this.getExecution(), clientInfo.user),
       user: clientInfo.user,
       clientReq,
     },

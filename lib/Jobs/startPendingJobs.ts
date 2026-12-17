@@ -4,7 +4,7 @@ import { prepareWhere } from "../DboBuilder/ViewHandler/prepareWhere";
 import { createExecutionContext, runTableHook } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { enqueueJob, getNewJob } from "./enqueueJob";
-import { getJobUser } from "./getJobContext";
+import { getJobExecutionUserId, getJobUser } from "./getJobContext";
 import { getJobDefinition } from "./getJobDefinition";
 import { getJobTableHandler } from "./getJobTableHandler";
 import { jobError, matchesJobTriggerCondition } from "./jobUtils";
@@ -37,7 +37,7 @@ export const startPendingJobs = async (
     if (isStopping()) return 0;
     const childJobName = parent.child_name;
     const childJobDefinition = getJobDefinition(prostgles.opts.jobs, childJobName);
-    const userId = parent.user_id ?? undefined;
+    const userId = getJobExecutionUserId(parent);
     const primaryKey = parent.target_row_pkey;
     const claim = async (transaction: Pick<JobTransaction["t"], "oneOrNone">) => {
       const claimed = await transaction.oneOrNone<Pick<JobRecord, "id">>(
@@ -62,8 +62,7 @@ export const startPendingJobs = async (
       const { user } = await getJobUser(prostgles, userId);
       await prostgles.runWithExecution(
         {
-          ...createExecutionContext(undefined),
-          user,
+          ...createExecutionContext(undefined, user, parent.initiated_by),
           job: { id: parent.id, name: parent.job_name },
         },
         () =>
@@ -106,7 +105,13 @@ export const startPendingJobs = async (
           }
           const failedAt = new Date().toISOString();
           await getJobTableHandler(prostgles, { dbx, t }).insert({
-            ...getNewJob(childJobName, childJobDefinition, primaryKey, userId),
+            ...getNewJob({
+              name: childJobName,
+              definition: childJobDefinition,
+              targetRowPkey: primaryKey,
+              userId,
+              initiatedBy: parent.initiated_by,
+            }),
             status: "failed",
             error: jobError(error),
             created_at: failedAt,
@@ -166,4 +171,6 @@ const parentFields = [
   "target_table",
   "target_row_pkey",
   "user_id",
+  "run_as",
+  "initiated_by",
 ] as const satisfies readonly (keyof JobRecord)[];

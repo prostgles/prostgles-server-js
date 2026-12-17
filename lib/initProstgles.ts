@@ -93,7 +93,7 @@ export type OnReadyParams<S, Context = undefined> = OnReadyParamsCommon & {
 export type ContextCleanup = () => MaybePromise<void>;
 export type CreateContextParams<S> = OnReadyParamsCommon & {
   dbo: DBHandlerServer<S>;
-  /** Read at call time; undefined outside a function, client operation, or table hook. */
+  /** Read at call time; undefined outside a job, function, client operation, or table hook. */
   getExecution: () => ExecutionContext | undefined;
   onCleanup: (cleanup: ContextCleanup) => void;
 };

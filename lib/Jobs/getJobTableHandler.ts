@@ -19,5 +19,5 @@ type JobTableHandler = Pick<
     },
     "jobs"
   >,
-  "findOne" | "insert" | "update" | "count"
+  "findOne" | "insert" | "count"
 >;

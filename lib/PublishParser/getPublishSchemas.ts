@@ -14,15 +14,13 @@ export const getPublishSchemas = async (
     return;
   }
   const entries = publishParser.parsedPublish;
-  const { tablesOrViews } = publishParser;
   const profiles: ClientSchemaProfiles = fromEntries(
     await Promise.all(
       entries.map(async ({ name, publish, userTypes }) => {
         const resolvedPublishObject = getPublishedObjectFromResult(
           publish,
-          tablesOrViews,
+          publishParser,
           undefined,
-          publishParser.dbo,
           "schemaGeneration",
         );
         const tableNames = getPublishedTableNames(publishParser, resolvedPublishObject);

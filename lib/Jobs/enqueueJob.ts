@@ -63,30 +63,31 @@ export const enqueueJob = async (
     advisoryLockKey: stableStringify([tableSQL, name, table, targetRowPkey]),
   });
   if (options.occurrence) {
-    const existing = await jobs.findOne({
-      job_name: name,
-      occurrence: options.occurrence.toISOString(),
-    });
+    const existing = await jobs.findOne(
+      { job_name: name, occurrence: options.occurrence.toISOString() },
+      { select: { id: 1 } },
+    );
     if (existing) {
       return { jobId: existing.id, targetRow: undefined };
     }
   }
-  const active = await jobs.findOne(
-    {
-      $and: [
-        { job_name: name, target_table: table, target_row_pkey: targetRowPkey },
-        { $or: [{ status: "pending" }, { status: "running" }] },
-      ],
-    },
-    { orderBy: { created_at: 1 } },
-  );
-  if (active && definition.onConflict === "skip") {
-    if (options.jobId && definition.trigger.type !== "manual") {
-      throw new Error("Cannot skip an active job when a job ID is supplied");
+  if (definition.onConflict === "skip") {
+    const active = await jobs.findOne(
+      {
+        $and: [
+          { job_name: name, target_table: table, target_row_pkey: targetRowPkey },
+          { $or: [{ status: "pending" }, { status: "running" }] },
+        ],
+      },
+      { select: { id: 1 }, orderBy: { created_at: 1 } },
+    );
+    if (active) {
+      if (options.jobId && definition.trigger.type !== "manual") {
+        throw new Error("Cannot skip an active job when a job ID is supplied");
+      }
+      return setJobId(active.id);
     }
-    return setJobId(active.id);
-  }
-  if (active && definition.onConflict === "replace") {
+  } else if (definition.onConflict === "replace") {
     await transaction.t.none(
       `
       UPDATE ${tableSQL} 
@@ -102,7 +103,15 @@ export const enqueueJob = async (
       { jobName: name, targetTable: table, targetRowPkey },
     );
   }
-  const job = getNewJob(name, definition, targetRowPkey, options.userId, options.jobId);
+  const execution = prostgles.getExecution();
+  const job = getNewJob({
+    name,
+    definition,
+    targetRowPkey,
+    userId: options.userId,
+    initiatedBy: execution ? execution.initiatedBy : (options.userId ?? null),
+    id: options.jobId,
+  });
   await jobs.insert({
     ...job,
     params,
@@ -112,13 +121,21 @@ export const enqueueJob = async (
   return setJobId(job.id);
 };
 
-export const getNewJob = (
-  name: string,
-  { trigger, retry }: RuntimeJobDefinition,
-  targetRowPkey: JobRecord["target_row_pkey"],
-  userId: string | undefined,
-  id: string = randomUUID(),
-) =>
+export const getNewJob = ({
+  name,
+  definition: { trigger, retry },
+  targetRowPkey,
+  userId,
+  initiatedBy,
+  id = randomUUID(),
+}: {
+  name: string;
+  definition: RuntimeJobDefinition;
+  targetRowPkey: JobRecord["target_row_pkey"];
+  userId: string | undefined;
+  initiatedBy: JobRecord["initiated_by"];
+  id?: string;
+}) =>
   ({
     id,
     job_name: name,
@@ -126,6 +143,7 @@ export const getNewJob = (
     target_row_pkey: targetRowPkey,
     params: {},
     user_id: userId ?? null,
+    initiated_by: initiatedBy,
     max_attempts: retry?.maxAttempts ?? 1,
     max_stalled_count: retry?.maxStalledCount ?? 3,
     delay_ms: retry?.delayMs ?? 1000,

@@ -12,6 +12,7 @@ import { Prostgles, type DB } from "prostgles-server/dist/Prostgles";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import * as cronSchedule from "prostgles-server/dist/Jobs/cronSchedule";
 import { enqueueSchedules } from "prostgles-server/dist/Jobs/enqueueSchedules";
+import { validateJobDefinitions } from "prostgles-server/dist/Jobs/getJobDefinition";
 import * as jobParams from "prostgles-server/dist/Jobs/getJobParams";
 import { getJobRetention } from "prostgles-server/dist/Jobs/getJobRetention";
 import { pruneJobs } from "prostgles-server/dist/Jobs/pruneJobs";
@@ -50,6 +51,8 @@ export const testJobRetention = async (parentDb: DB) => {
       const result = await prostgles.init(() => {}, { type: "init" });
       instances.push(result);
       const db = prostgles.db!;
+      const enqueueWithFreshSchedules = async () =>
+        enqueueSchedules(prostgles, await validateJobDefinitions(prostgles));
       const insertRun = async (
         status: JobStatus,
         age: string,
@@ -87,7 +90,7 @@ export const testJobRetention = async (parentDb: DB) => {
       });
 
       await context.test(
-        "requires retention and validates interval strings, numeric ages and counts during configuration",
+        "validates interval strings, numeric ages and counts during configuration",
         async () => {
           const validPolicies: JobRetention[] = [
             "forever",
@@ -102,7 +105,7 @@ export const testJobRetention = async (parentDb: DB) => {
             retained.retention = policy;
             await prostgles.jobs.validate();
           }
-          const invalidPolicies: unknown[] = [
+          const invalidPolicies: JobRetention[] = [
             ...[
               "",
               "nonsense",
@@ -112,32 +115,17 @@ export const testJobRetention = async (parentDb: DB) => {
               "999999999999999999999 days",
               "1d'; SELECT 1; --",
             ].map((succeeded) => ({ succeeded })),
-            ...[0, -1, Infinity, NaN, null, true, {}, "forever"].map((maxAge) => ({
+            ...[0, -1, Infinity, NaN, "forever"].map((maxAge) => ({
               succeeded: { maxAge },
             })),
-            ...[-1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, "2", null].map((maxCount) => ({
+            ...[-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1].map((maxCount) => ({
               succeeded: { maxCount },
             })),
-            { succeeded: {} },
-            { succeeded: { maxAge: "1d", typo: 1 } },
-            { succeeded: null },
-            { pending: "1d" },
-            { running: "1d" },
-            undefined,
-            null,
-            [],
-            "7d",
           ];
           for (const policy of invalidPolicies) {
-            retained.retention = policy as JobRetention;
+            retained.retention = policy;
             await assert.rejects(prostgles.jobs.validate(), /Invalid job retention for retained/);
           }
-          /* @ts-expect-error Exercise omitted retention from an untyped configuration. */
-          delete retained.retention;
-          await assert.rejects(
-            prostgles.refreshDBO(),
-            /Invalid job retention for retained: required for scheduled jobs/,
-          );
           retained.retention = { succeeded: "invalid interval" };
           await assert.rejects(
             prostgles.refreshDBO(),
@@ -146,18 +134,6 @@ export const testJobRetention = async (parentDb: DB) => {
           retained.retention = { succeeded: "7d" };
           await prostgles.refreshDBO();
           await prostgles.jobs.stop();
-          const originalDefinitions = prostgles.opts.jobs!.definitions;
-          for (const retention of [{ succeeded: "1d" }, "forever"]) {
-            const rowJob = defineJob({
-              trigger: { type: "row", table: "records", on: ["insert"] },
-              run: async () => {},
-              /* @ts-expect-error Retention is only supported for scheduled jobs. */
-              retention,
-            });
-            prostgles.opts.jobs!.definitions = { rowJob };
-            await assert.rejects(prostgles.jobs.validate(), /Invalid job retention for rowJob/);
-          }
-          prostgles.opts.jobs!.definitions = originalDefinitions;
         },
       );
 
@@ -236,7 +212,7 @@ export const testJobRetention = async (parentDb: DB) => {
         assert.equal(await result.jobs.get(jobId), undefined);
       });
 
-      await context.test("manual jobs require retention and prune completed starts", async () => {
+      await context.test("manual jobs prune completed starts", async () => {
         const manual = defineJob({
           trigger: { type: "manual" },
           retention: "forever",
@@ -244,10 +220,6 @@ export const testJobRetention = async (parentDb: DB) => {
         });
         prostgles.opts.jobs!.definitions.manual = manual;
         try {
-          /* @ts-expect-error Exercise an untyped manual job without retention. */
-          delete manual.retention;
-          await assert.rejects(prostgles.jobs.validate(), /required for manual jobs/);
-          manual.retention = "forever";
           await prostgles.jobs.validate();
           const { jobId } = await result.jobs.start("manual");
           prostgles.jobs.start();
@@ -301,7 +273,7 @@ export const testJobRetention = async (parentDb: DB) => {
           retained.trigger.cron = "* * * * *";
           retained.retention = { succeeded: { maxCount: 0 } };
           try {
-            await enqueueSchedules(prostgles, new Map());
+            await enqueueWithFreshSchedules();
             const [jobId] = await remainingIds();
             assert(jobId);
             await db.none(
@@ -309,7 +281,7 @@ export const testJobRetention = async (parentDb: DB) => {
               { jobId },
             );
             await pruneJobs(prostgles, await getJobRetention(prostgles));
-            await enqueueSchedules(prostgles, new Map());
+            await enqueueWithFreshSchedules();
             assert.deepEqual(await remainingIds(), [jobId]);
             await db.none(
               "UPDATE retention_queue SET occurrence = date_trunc('minute', clock_timestamp()) - interval '2 minutes' WHERE id = ${jobId}",
@@ -317,7 +289,7 @@ export const testJobRetention = async (parentDb: DB) => {
             );
             await pruneJobs(prostgles, await getJobRetention(prostgles));
             assert.deepEqual(await remainingIds(), []);
-            await enqueueSchedules(prostgles, new Map());
+            await enqueueWithFreshSchedules();
             const remainingRun = await db.one<{ id: string; current: boolean }>(
               "SELECT id, occurrence >= date_trunc('minute', clock_timestamp()) AS current FROM retention_queue WHERE target_table IS NULL",
             );
@@ -339,15 +311,21 @@ export const testJobRetention = async (parentDb: DB) => {
           }>("SELECT date_trunc('minute', clock_timestamp()) - interval '2 minutes' AS occurrence");
           const occurrence = new Date(occurrenceTimestamp);
           /* Simulate the database clock advancing after each occurrence was selected. */
-          testContext.mock.method(cronSchedule, "parseCronSchedule", () => () => occurrence);
-          const schedules = new Map<string, string>();
+          const parse = testContext.mock.method(
+            cronSchedule,
+            "parseCronSchedule",
+            () => () => occurrence,
+          );
+          const schedules = await validateJobDefinitions(prostgles);
           await enqueueSchedules(prostgles, schedules);
+          await enqueueSchedules(prostgles, schedules);
+          assert.equal(parse.mock.callCount(), schedules.length);
           assert.equal((await remainingIds()).length, 2);
           assert.deepEqual(
-            [...schedules.values()],
-            [occurrence.toISOString(), occurrence.toISOString()],
+            schedules.map((schedule) => schedule.lastOccurrence),
+            [occurrence, occurrence],
           );
-          await enqueueSchedules(prostgles, new Map());
+          await enqueueWithFreshSchedules();
           assert.equal((await remainingIds()).length, 2);
         },
       );
@@ -368,6 +346,7 @@ export const testJobRetention = async (parentDb: DB) => {
           testContext.mock.method(cronSchedule, "parseCronSchedule", (trigger: ScheduleTrigger) =>
             trigger === retained.trigger ? () => occurrence : parseCronSchedule(trigger),
           );
+          const schedules = await validateJobDefinitions(prostgles);
           const policies = await getJobRetention(prostgles);
           const getJobParams = jobParams.getJobParams;
           testContext.mock.method(
@@ -380,9 +359,9 @@ export const testJobRetention = async (parentDb: DB) => {
               return getJobParams(...parameters);
             },
           );
-          const schedules = new Map<string, string>();
           await enqueueSchedules(prostgles, schedules);
-          assert.equal(schedules.get("retained"), occurrence.toISOString());
+          const schedule = schedules.find(({ name }) => name === "retained");
+          assert.deepEqual(schedule?.lastOccurrence, occurrence);
           assert.deepEqual(await remainingIds(), [jobId]);
           await pruneJobs(prostgles, policies);
           assert.deepEqual(await remainingIds(), []);

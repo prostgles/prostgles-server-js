@@ -5,7 +5,7 @@ import { runJob } from "./runJob";
 import { jobError } from "./jobUtils";
 import { getJobTableHandler } from "./getJobTableHandler";
 import { claimJob } from "./claimJob";
-import { enqueueSchedules } from "./enqueueSchedules";
+import { enqueueSchedules, type JobSchedule } from "./enqueueSchedules";
 import { getJobTableName, validateJobDefinitions } from "./getJobDefinition";
 import { validateJobControlBindings } from "./getJobControlBinding";
 import { getJobRetention, type JobRetentionPolicy } from "./getJobRetention";
@@ -28,7 +28,7 @@ export class JobManager {
   private timer?: ReturnType<typeof setTimeout>;
   private ticking?: Promise<void>;
   private readonly running = new Map<AbortController, Promise<void>>();
-  private readonly schedules = new Map<string, string>();
+  private schedules: JobSchedule[] = [];
   private pendingChildOffset = 0;
   private retention: JobRetentionPolicy[] = [];
   private nextRetentionCleanup = 0;
@@ -36,9 +36,10 @@ export class JobManager {
   readonly api: Jobs;
 
   validate = async () => {
-    await validateJobDefinitions(this.prostgles, this.prostgles.dboBuilder.tables);
+    const schedules = await validateJobDefinitions(this.prostgles);
     validateJobControlBindings(this.prostgles.opts);
     this.retention = await getJobRetention(this.prostgles);
+    this.schedules = schedules;
     this.nextRetentionCleanup = 0;
   };
 
@@ -56,7 +57,9 @@ export class JobManager {
       controller.abort(new Error("Job runner stopping"));
     await this.ticking;
     await Promise.all(this.running.values());
-    this.schedules.clear();
+    for (const schedule of this.schedules) {
+      schedule.lastOccurrence = undefined;
+    }
     this.pendingChildOffset = 0;
     this.nextRetentionCleanup = 0;
   };
@@ -87,7 +90,7 @@ export class JobManager {
         // stop() can run while a preceding claim is pending.
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         if (this.stopped) return;
-        const job = await claimJob(prostgles, name, definition.concurrency ?? 1);
+        const job = await claimJob(prostgles, name);
         if (!job) break;
         const controller = new AbortController();
         // stop() may have started while the claim was in flight.

@@ -46,7 +46,7 @@ export type ClientDBHandlerRequest =
       /** Trusted server-only identity, resolved through auth.findUser on every operation. */
       userId: string;
       /**
-       * Attach calls from outside an execution to this user's running root function or job.
+       * Attach external calls to this user's running function or job.
        * When audit is enabled, the handler's permissions must exclude raw SQL.
        */
       runId?: string;
@@ -98,7 +98,9 @@ export const getClientHandlers = async <S = void>(
   }
 
   const runClientOperation = async <T>(callback: () => Promise<T>) =>
-    getParentExecution ? prostgles.runWithExecution(getParentExecution(), callback) : callback();
+    getParentExecution ?
+      prostgles.runWithExecution({ ...getParentExecution(), clientReq }, callback)
+    : callback();
 
   const getTableHandlers = (
     transactionHandlers?: DbTxTableHandlers,

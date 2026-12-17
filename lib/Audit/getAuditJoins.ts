@@ -3,11 +3,18 @@ import type { Prostgles } from "../Prostgles";
 import type { Join } from "../ProstglesTypes";
 import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
 import { parseAuditConfig } from "./parseAuditConfig";
-import { AUDIT_TABLE_COLUMN_NAMES } from "./AuditTable";
-import { getAuditJobIdSQL } from "./getAuditJobIdSQL";
+import {
+  AUDIT_TABLE_COLUMN_NAMES,
+  type AuditTableRow,
+  type InvocationAuditRow,
+} from "./AuditTable";
+import { getAuditJobIdSQL, getAuditRunIdSQL } from "./getAuditJobIdSQL";
 
 export const AUDIT_JOB_JOIN_NAME = "executed_by_job";
 export const AUDIT_ROW_JOIN_NAME = "audited_row";
+export const AUDIT_INVOCATION_JOIN_NAME = "executed_by_invocation";
+
+type AuditContext = NonNullable<AuditTableRow["execution_context"]>;
 
 export const getAuditJoins = (prostgles: Prostgles, tables: TableSchema[]): Join[] => {
   const audit = parseAuditConfig(prostgles, tables);
@@ -43,6 +50,26 @@ export const getAuditJoins = (prostgles: Prostgles, tables: TableSchema[]): Join
           $joinName: AUDIT_JOB_JOIN_NAME,
           $sql: ({ left, right }) =>
             `${getAuditJobIdSQL(left(AUDIT_TABLE_COLUMN_NAMES.execution_context))} = ${right("id")}`,
+        },
+      ],
+    });
+  }
+  const invocationsTable = prostgles.opts.audit?.invocationsTableName;
+  if (invocationsTable) {
+    joins.push({
+      tables: [audit.tableName, invocationsTable],
+      on: [
+        {
+          $joinName: AUDIT_INVOCATION_JOIN_NAME,
+          $sql: ({ left, right }) => {
+            const context = left(AUDIT_TABLE_COLUMN_NAMES.execution_context);
+            const invocations = "invocations" satisfies keyof AuditContext;
+            const id = "id" satisfies keyof AuditContext[typeof invocations][number];
+            const runId = right("run_id" satisfies keyof InvocationAuditRow);
+            const invocationId = right("invocation_id" satisfies keyof InvocationAuditRow);
+            return `${getAuditRunIdSQL(context)} = ${runId} AND
+              ${context}->'${invocations}' @> jsonb_build_array(jsonb_build_object('${id}', ${invocationId}))`;
+          },
         },
       ],
     });

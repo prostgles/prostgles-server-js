@@ -1,6 +1,7 @@
 import type pgPromise from "pg-promise";
 import type {
   AnyObject,
+  AtLeastOne,
   DBSchema,
   FullFilter,
   JobControlOperation,
@@ -47,6 +48,7 @@ export type RowTrigger<S, T extends JobTableName<S>> = {
   /** Row mutations that start this job. Use an empty array to disable mutation triggers. */
   on: ("insert" | "update")[];
   /** When any listed row job on this table succeeds, durably request a start for its primary key.
+   * The child inherits the parent's execution user as its caller, just like jobs.start().
    * Each worker checks `when` against the current row when it attempts the start.
    * Writing the child's jobIdColumn runs table hooks and skips automatic job triggers.
    * Enqueue errors are recorded on the child when possible. Siblings proceed independently.
@@ -65,18 +67,23 @@ export type RowTrigger<S, T extends JobTableName<S>> = {
 /** Missed occurrences while all workers are stopped are not replayed. */
 export type ScheduleTrigger = { type: "schedule"; cron: string; timezone?: string };
 export type ManualTrigger = { type: "manual" };
+export const jobRetentionStatuses = [
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const satisfies readonly JobStatus[];
 export type JobRetention =
   | "forever"
   | Partial<
       Record<
-        Extract<JobStatus, "succeeded" | "failed" | "cancelled">,
+        (typeof jobRetentionStatuses)[number],
         | string
-        | {
+        | AtLeastOne<{
             /** Positive milliseconds or a PostgreSQL interval, measured from finished_at. */
-            maxAge?: number | string;
+            maxAge: number | string;
             /** Keep the newest runs of this status. Zero removes all eligible runs. */
-            maxCount?: number;
-          }
+            maxCount: number;
+          }>
       >
     >;
 export type JobContext<
@@ -99,6 +106,15 @@ export type JobContext<
   /** Update the numeric progress and message in a single write. */
   progressWithMessage: (done: number, total: number, message: string | null) => Promise<void>;
   progressMessage: (message: string | null) => Promise<void>;
+  /** Append timestamped messages to this run's bounded log, preserving previous attempts. */
+  log: (message: string | readonly string[]) => Promise<void>;
+  /** Log a milestone and update the live progress label and optional counts in one write. */
+  logProgress: (
+    message: string,
+    progress?: NonNullable<JobRecord["progress_numeric"]>,
+  ) => Promise<void>;
+  /** Append a non-fatal warning to this attempt, visible to readers of the warnings column. */
+  warn: (message: string) => Promise<void>;
   checkpoint: { get<C>(): Promise<C | undefined>; set<C>(value: C): Promise<void> };
   fail: (reason: string) => never;
 };
@@ -191,7 +207,8 @@ export type Jobs = {
   ) => Promise<{ jobId: string }>;
   /** Server operation. Expose through a published function to authorize client calls. */
   cancel: (id: string) => Promise<void>;
-  /** Server operation. The user context determines who the new run executes as. */
+  /** Server operation. The new run uses `options.userId` or the current user as its caller.
+   * It never inherits the previous run's caller. */
   rerun: (
     id: string,
     params?: Record<string, JobValue>,
@@ -215,8 +232,9 @@ type JobDefinitionOptions<
   Context,
 > = {
   params?: P;
-  /** Defaults to system. User jobs enforce the triggering/rerunning user's publish rules. */
-  runAs?: "system" | "user";
+  /** Determines permissions for the trigger row lookup and the job handler's `dbo`.
+   * Defaults to "system". "user" uses the caller's permissions. */
+  runAs?: "system" | "user" | { userId: string };
   /**
    * Failures and stalled executions have separate retry budgets and backoff counts.
    * Graceful shutdowns consume neither.

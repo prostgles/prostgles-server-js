@@ -8,7 +8,7 @@ import type { Prostgles } from "./Prostgles";
 type AuditExecutionContext = NonNullable<AuditTableRow["execution_context"]>;
 type AuditInvocation = AuditExecutionContext["invocations"][number];
 
-export type FunctionInvocation = Extract<AuditInvocation, { type: "function" }> & {
+export type FunctionInvocation = Required<Extract<AuditInvocation, { type: "function" }>> & {
   relatedRecords: {
     argName: string;
     tableName: string;
@@ -27,7 +27,9 @@ export type JobControlInvocation = Extract<AuditInvocation, { type: "jobControl"
 type Invocation = FunctionInvocation | TriggerInvocation | JobControlInvocation;
 
 /** Correlation metadata only; database authorization still uses the explicit caller. */
-export type ExecutionContext = Omit<AuditExecutionContext, "invocations"> & {
+export type ExecutionContext = Omit<AuditExecutionContext, "invocations" | "initiatedBy"> & {
+  /** Original caller, preserved when a job runs as a different user. */
+  readonly initiatedBy: Required<AuditExecutionContext>["initiatedBy"];
   user: undefined | SessionUser["user"];
   clientReq: undefined | AuthClientRequest;
   /** Invocation ancestry, oldest first. Parallel branches have separate lists. */
@@ -119,10 +121,15 @@ export const runJobControl = <T>(
 
 const hookKeys = new WeakMap<TriggerInvocation | JobControlInvocation, string>();
 
-export const createExecutionContext = (parent: ExecutionContext | undefined): ExecutionContext =>
+export const createExecutionContext = (
+  parent: ExecutionContext | undefined,
+  user?: SessionUser["user"],
+  initiatedBy: ExecutionContext["initiatedBy"] = user?.id ?? null,
+): ExecutionContext =>
   parent ?? {
     runId: randomUUID(),
+    initiatedBy,
     invocations: [],
     clientReq: undefined,
-    user: undefined,
+    user,
   };

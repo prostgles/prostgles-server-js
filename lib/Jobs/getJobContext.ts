@@ -1,21 +1,22 @@
+import type { ClaimedJob } from "./claimJob";
+import type { JobRecord } from "./JobTypes";
 import type { Prostgles } from "../Prostgles";
 import { createServerSideRequest } from "../Auth/utils/serverSideRequest";
 import { getClientHandlers } from "../WebsocketAPI/getClientHandlers";
-import type { RuntimeJobDefinition } from "./JobTypes";
 import type { DBHandlerServer } from "../DBSchemaBuilder/DBSchemaBuilder";
 
-export const getJobContext = async (
-  prostgles: Prostgles,
-  definition: RuntimeJobDefinition,
-  userId: string | undefined,
-) => {
-  const { request, user } = await getJobUser(prostgles, userId);
+export const getJobContext = async (prostgles: Prostgles, job: ClaimedJob) => {
+  const { request, user } = await getJobUser(prostgles, getJobExecutionUserId(job));
   const base = { user, context: prostgles.context };
-  if (definition.runAs !== "user") {
-    if (!prostgles.dbo) throw new Error("Database handlers are not initialized");
+  if ((job.definition.runAs ?? "system") === "system") {
+    if (!prostgles.dbo) {
+      throw new Error("Database handlers are not initialized");
+    }
     return { ...base, dbo: prostgles.dbo as DBHandlerServer };
   }
-  if (!request) throw new Error("Job user no longer exists");
+  if (!request) {
+    throw new Error("Job user no longer exists");
+  }
   const handlers = await getClientHandlers(prostgles, request, undefined);
   return {
     ...base,
@@ -26,6 +27,10 @@ export const getJobContext = async (
     } as unknown as DBHandlerServer,
   };
 };
+
+/** System jobs retain their caller as the execution user. */
+export const getJobExecutionUserId = (job: Pick<JobRecord, "run_as" | "user_id">) =>
+  job.run_as ?? job.user_id ?? undefined;
 
 export const getJobUser = async (prostgles: Prostgles, userId: string | undefined) => {
   if (userId === undefined) return { request: undefined, user: undefined };
