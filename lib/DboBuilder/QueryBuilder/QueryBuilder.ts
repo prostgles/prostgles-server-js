@@ -234,6 +234,7 @@ export class SelectItemBuilder {
       functions: this.functions,
       computedFields: this.computedFields,
       allowedFields: this.allowedFieldsIncludingComputed,
+      columns: this.columns,
     });
 
     if (Object.keys(aggregateOptions).length) {

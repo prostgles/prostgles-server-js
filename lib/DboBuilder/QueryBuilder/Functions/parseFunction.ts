@@ -1,3 +1,5 @@
+import { type ColumnInfo } from "prostgles-types";
+import { QueryAccessError } from "../../QueryAccessError";
 import type { FieldSpec, FunctionSpec } from "./Functions";
 
 export const parseFunction = (funcData: {
@@ -6,12 +8,13 @@ export const parseFunction = (funcData: {
   functions: FunctionSpec[];
   computedFields: Pick<FieldSpec, "name">[];
   allowedFields: string[];
+  columns: ColumnInfo[];
 }): FunctionSpec => {
-  const { func, args, functions, allowedFields } = funcData;
+  const { func, args, functions, allowedFields, computedFields, columns } = funcData;
 
   /* Function is computed column. No checks needed */
   if (typeof func !== "string") {
-    const computedCol = funcData.computedFields.find((c) => c.name === func.name);
+    const computedCol = computedFields.find((c) => c.name === func.name);
     if (!computedCol)
       throw `Unexpected function: computed column spec not found for ${JSON.stringify(func.name)}`;
     return func;
@@ -39,13 +42,21 @@ export const parseFunction = (funcData: {
   /* Validate fields */
   const fields = funcDef.getFields(args);
   if (fields !== "*") {
-    fields.forEach((fieldKey) => {
-      if (typeof fieldKey !== "string" || !allowedFields.includes(fieldKey)) {
-        throw makeErr(
-          `getFields() => field name ${JSON.stringify(fieldKey)} is invalid or disallowed`
-        );
+    const disallowedOrInvalidFields = fields.filter((field) => !allowedFields.includes(field));
+    if (disallowedOrInvalidFields.length) {
+      const message = makeErr(
+        `getFields() => ${JSON.stringify(disallowedOrInvalidFields)} are invalid or disallowed`,
+      );
+
+      const hasInvalidField = disallowedOrInvalidFields.some(
+        (field) => !columns.some(({ name }) => name === field),
+      );
+
+      if (hasInvalidField) {
+        throw message;
       }
-    });
+      throw new QueryAccessError(message);
+    }
     if ((funcDef.minCols ?? 0) > fields.length) {
       throw makeErr(`Less columns provided than necessary (minCols=${funcDef.minCols})`);
     }

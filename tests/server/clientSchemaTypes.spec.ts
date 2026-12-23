@@ -992,19 +992,27 @@ export const testClientSchemaTypes = async (db: DB) => {
               /userId cannot be combined/,
             );
 
-            const socketError = await new Promise((resolve) => {
-              sockets[0]!.emit(
-                CHANNELS.DEFAULT,
-                {
-                  tableName: privateTableName,
-                  command: "find",
-                  userId: "user-admin",
-                  clientReq: { userId: "user-admin" },
-                },
-                (error: unknown) => resolve(error),
-              );
+            const [guestSocket] = sockets;
+            assert(guestSocket);
+            const socketError: unknown = await guestSocket.emitWithAck(CHANNELS.DEFAULT, {
+              tableName: privateTableName,
+              command: "find",
+              userId: "user-admin",
+              clientReq: { userId: "user-admin" },
             });
             assert(socketError);
+            /* Permission errors returned before dispatch must retain their message on the wire. */
+            assert.deepEqual(
+              await guestSocket.emitWithAck(CHANNELS.DEFAULT, {
+                tableName: privateTableName,
+                command: "find",
+              }),
+              { message: `Invalid or disallowed table: ${privateTableName}` },
+            );
+            assert.deepEqual(
+              await guestSocket.emitWithAck(CHANNELS.DEFAULT, { tableName, command: "delete" }),
+              { message: `Invalid or disallowed command: ${tableName}.delete` },
+            );
             for (const token of ["guest", undefined]) {
               const headers = {
                 "content-type": "application/json",

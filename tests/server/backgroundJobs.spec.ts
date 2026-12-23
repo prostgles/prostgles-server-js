@@ -10,6 +10,7 @@ import {
   isFunctionInputUnion,
   ROW_ACTIONS_COLUMN,
   type JobValue,
+  type JSONB,
   type JSONBObjectTypeIfDefined,
 } from "prostgles-types";
 import prostgles, {
@@ -66,6 +67,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
     const adminId = randomUUID();
     const table = "records";
     const queueName = `queue_${randomUUID().slice(0, 8)}` as const;
+    const restrictedLookup: JSONB.RowLookup = {
+      type: "RowLookup",
+      table: queueName,
+      filter: { cancel_requested: false },
+    };
     const queue = `"${queueName}"`;
     let instance: InitResult<JobTestSchema> | undefined;
     let other: InitResult<JobTestSchema> | undefined;
@@ -301,11 +307,26 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                   jobs.withTransaction(dbx).rerun(String(id), size === undefined ? {} : { size }),
                 ),
             }),
+            restrictedJob: defineFunction({
+              input: {
+                row: restrictedLookup,
+                other: { type: "RowLookup", table: queueName },
+              },
+              run: () => undefined,
+            }),
+            lookupByJobName: defineFunction({
+              input: {
+                name: { type: "ValueLookup", table: queueName, column: "job_name" },
+                row: { type: "RowLookup", table: queueName },
+              },
+              run: () => undefined,
+            }),
             cancelJob: defineFunction({
               // Exercise the jobs API in unrestricted contexts as well as rerunJob's restricted context.
               unrestrictedDbAccess: true,
               input: {
                 row: { type: "RowLookup", table: queueName, filter: { status: "running" } },
+                optionalRow: { ...restrictedLookup, optional: true },
               },
               run: ({ row }, { jobs }) => jobs.cancel(String(row.id)),
             }),
@@ -317,7 +338,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         rules[queueName] = {
           select: {
             fields: ["id", "job_name", "status"],
-            filterFields: "*",
+            filterFields: { cancel_requested: 0, output: 0, child_name: 0, job_name: 0 },
             forcedFilter:
               user?.type === "admin" ?
                 {}
@@ -1472,6 +1493,58 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         assert.deepEqual(await alice.clientDb[queueName]!.findOne({ id: job.id }, { select }), {
           [ROW_ACTIONS_COLUMN]: ["rerunJob"],
         });
+        /* Another matching lookup cannot make a required, inaccessible input usable. */
+        const originalFilter = restrictedLookup.filter;
+        const getActions = () => alice.clientDb[queueName]!.findOne({ id: job.id }, { select });
+        try {
+          for (const filter of [
+            { "cancel_requested.$eq": false },
+            { "output->>status": "ok" },
+            { $filter: [{ $column: "cancel_requested" }, "=", false] },
+            { $filter: [{ $left: ["child_name", 1] }, "=", "a"] },
+            { $term_highlight: [["child_name"], "a", { returnType: "boolean" }] },
+          ]) {
+            restrictedLookup.filter = filter;
+            assert.deepEqual(await getActions(), { [ROW_ACTIONS_COLUMN]: ["rerunJob"] });
+          }
+          restrictedLookup.filter = {
+            $existsJoined: { path: [{ table, on: [{ id: "owner" }] }], filter: {} },
+          };
+          await assert.rejects(getActions, { message: /Invalid path specified for join/ });
+          for (const filter of [
+            { missing_column: true },
+            { cancel_requested: false, missing_column: true },
+            { missing_column: true, cancel_requested: false },
+            { $filter: [{ $jsonb_diff: ["output", "missing_column"] }, "=", null] },
+          ]) {
+            restrictedLookup.filter = filter;
+            await assert.rejects(getActions, { message: /missing_column/ });
+          }
+        } finally {
+          restrictedLookup.filter = originalFilter;
+        }
+        await assert.rejects(
+          alice.clientMethods.restrictedJob!.run({ row: { id: job.id }, other: { id: job.id } }),
+          { message: /cancel_requested/ },
+        );
+        /* A selectable job name cannot be used as a lookup when filtering by it is denied. */
+        await assert.rejects(
+          alice.clientMethods.lookupByJobName!.run({
+            name: visibleJob.job_name,
+            row: { id: job.id },
+          }),
+          { message: /job_name/ },
+        );
+        const queueOnly = await instance!.getClientDBHandlers(
+          { userId: aliceId },
+          {
+            tables: { [queueName]: { select: true } },
+            methods: { rerunJob: true, cancelJob: true },
+          },
+        );
+        assert.deepEqual(await queueOnly.clientDb[queueName]!.findOne({ id: job.id }, { select }), {
+          [ROW_ACTIONS_COLUMN]: [],
+        });
         assert.deepEqual(await admin.clientDb[queueName]!.findOne({ id: job.id }, { select }), {
           [ROW_ACTIONS_COLUMN]: [],
         });
@@ -1538,6 +1611,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         assert.deepEqual(await alice.clientDb[queueName]!.findOne({ id: running.id }, { select }), {
           [ROW_ACTIONS_COLUMN]: ["cancelJob"],
         });
+        assert.deepEqual(
+          await queueOnly.clientDb[queueName]!.findOne({ id: running.id }, { select }),
+          { [ROW_ACTIONS_COLUMN]: ["cancelJob"] },
+        );
         await alice.clientMethods.cancelJob!.run({ row: { id: running.id } });
         await status(running.id, "cancelled");
         definitions.process!.runAs = "user";

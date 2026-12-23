@@ -30,6 +30,9 @@ type FunctionContextBase<S, SUser extends SessionUser, Context> = Pick<
   : SUser["user"];
 };
 
+/**
+ * Default server function context. `dbo` and `withClientDbTx` enforce the caller's publish rules.
+ */
 export type RestrictedFunctionContext<
   S = void,
   SUser extends SessionUser = SessionUser,
@@ -39,6 +42,10 @@ export type RestrictedFunctionContext<
   withClientDbTx: ClientHandlers<S>["withClientDbTx"];
 };
 
+/**
+ * Context for functions with `unrestrictedDbAccess`. Provides server table handlers and direct
+ * SQL access. Use `getClientDBHandlers` for operations subject to the caller's publish rules.
+ */
 export type UnrestrictedFunctionContext<
   S = void,
   SUser extends SessionUser = SessionUser,
@@ -50,26 +57,37 @@ export type UnrestrictedFunctionContext<
   getClientDBHandlers: PublishParams<S, SUser>["getClientDBHandlers"];
 };
 
+/** Data and database access passed as the second argument to a published server function. */
 export type ServerFunctionContext =
   | RestrictedFunctionContext<void, SessionUser, unknown>
   | UnrestrictedFunctionContext<void, SessionUser, unknown>;
 
+/** Defines a callable server function. Use `defineFunction` to infer its inputs and context. */
 export type ServerFunctionDefinition = {
+  /**
+   * Schema used to validate the caller's arguments. An array describes alternative input shapes.
+   */
   input?: FunctionInput;
   description?: string;
+  /** Grants the handler direct server database access. By default `dbo` uses the caller's rules. */
   unrestrictedDbAccess?: true;
+  /** Describes the job operations this function exposes to clients. */
   jobControl?: JobControlFunctionMetadata;
+  /** Handles the validated input and execution context. The result is returned to the caller. */
   run: (...args: any[]) => MaybePromise<unknown>;
 };
 
 declare const serverFunctionContext: unique symbol;
+/** Carries schema, user and context types through function composition. Has no runtime value. */
 export type ServerFunctionContextMarker<S, SUser extends SessionUser, Context = undefined> = {
   [serverFunctionContext]?: [S, SUser, [Context] extends [undefined] ? never : Context];
 };
 
 type DefineFunctionArgs<TInput extends FunctionInput | undefined, Context, Return> = {
+  /** Schema for the arguments passed to `run`. An array describes alternative input shapes. */
   input?: TInput;
   description?: string;
+  /** Handles the validated input and execution context. */
   run: (args: JSONBObjectTypeIfDefined<TInput>, context: Context) => MaybePromise<Return>;
 };
 
@@ -109,21 +127,30 @@ type UsersTableRow<S> =
 
 type ValidDbSchema<S> = S extends DBSchema ? S : void;
 
+/** Functions keyed by their client-visible names. Names must be unique across groups. */
 export type ServerFunctionGroupFunctions<
   S = void,
   SUser extends SessionUser = SessionUser,
   Context = undefined,
 > = Record<string, ServerFunctionDefinition & ServerFunctionContextMarker<S, SUser, Context>>;
 
+/** Functions that share an access rule for the calling user. */
 export type ServerFunctionGroup<
   S = void,
   SUser extends SessionUser = SessionUser,
   Context = undefined,
 > = {
+  /**
+   * Filter passed to `auth.findUser` together with the caller's ID. Only matching users get
+   * access to this group's functions.
+   */
   userFilter: FullFilter<UsersTableRow<S>, ValidDbSchema<S>>;
   functions: ServerFunctionGroupFunctions<S, SUser, Context>;
 };
 
+/**
+ * Function groups keyed by configuration name. Clients call functions by their individual names.
+ */
 export type ServerFunctionDefinitions<
   S = void,
   SUser extends SessionUser = SessionUser,

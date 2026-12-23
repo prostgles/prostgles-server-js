@@ -452,6 +452,9 @@ void (async () => {
 
           log("Waiting for client...");
         } else if (process.env.TEST_TYPE === "server") {
+          /* Removing a string route must preserve array and RegExp routes. */
+          app.get(["/scripts", "/styles"], (_req, res) => res.sendStatus(200));
+          app.get(/^\/images$/, (_req, res) => res.sendStatus(200));
           await removeExpressRoutesTest(app);
           await serverOnlyQueries(dbo as unknown as DBHandlerServerInternal, db, withUserRLS);
           log("Server-only query tests successful");

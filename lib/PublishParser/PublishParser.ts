@@ -4,6 +4,7 @@ import type { AuthClientRequest, AuthResultWithSID, SessionUser } from "../Auth/
 import { getAuditTableRules } from "../Audit/getAuditTableRules";
 import type { DBHandlerServer } from "../DBSchemaBuilder/DBSchemaBuilder";
 import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
+import { QueryAccessError } from "../DboBuilder/QueryAccessError";
 import type { DB, DBHandlerServerInternal, Prostgles } from "../Prostgles";
 import { getClientHandlers } from "../WebsocketAPI/getClientHandlers";
 import { applyScopeToTableRules } from "./applyScopeToTableRules";
@@ -179,7 +180,7 @@ export class PublishParser {
         allowedFunctionsMap.set(name, { ...method, run: runWithContext });
       }
     }
-    return allowedFunctionsMap;
+    return { methods: allowedFunctionsMap, publishParams };
   }
 
   /**
@@ -260,10 +261,7 @@ export class PublishParser {
     });
 
     if (!tableRule) {
-      throw {
-        stack: ["getValidatedRequestRule()"],
-        message: "Invalid or disallowed table: " + tableName,
-      };
+      throw new QueryAccessError("Invalid or disallowed table: " + tableName);
     }
     return tableRule;
   }
@@ -306,7 +304,9 @@ export class PublishParser {
             })
           : tableScopeCommands[rule]);
         if (!methodAllowedInScope) {
-          throw `Invalid or disallowed command: ${tableName}.${command}. The PermissionsScope does not allow this command.`;
+          throw new QueryAccessError(
+            `Invalid or disallowed command: ${tableName}.${command}. The PermissionsScope does not allow this command.`,
+          );
         }
       }
     }
@@ -323,10 +323,7 @@ export class PublishParser {
     const isAllowed =
       rule === "schema" ? getObjectEntries(tableRule).some(([_, value]) => value) : tableRule[rule];
     if (!isAllowed) {
-      throw {
-        stack: ["getValidatedRequestRule()"],
-        message: `Invalid or disallowed command: ${tableName}.${command}`,
-      };
+      throw new QueryAccessError(`Invalid or disallowed command: ${tableName}.${command}`);
     }
   }
 

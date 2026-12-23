@@ -15,6 +15,7 @@ export function setupUserContextMiddleware(this: AuthHandler, app: e.Express) {
   upsertNamedExpressMiddleware(app, userContextMiddleware, "prostglesUserContextMiddleware");
 }
 
+/** Express request with a `getUser` method installed by the Prostgles auth middleware. */
 export interface RequestWithUser extends e.Request {
   getUser(): Promise<GetUserOrRedirected>;
 }

@@ -9,17 +9,12 @@ import type {
   LocalUploadedFileDetails,
 } from "./StorageClientTypes";
 
+/** Storage directory and free space requirements for `getLocalStorageClient`. */
 export type LocalConfig = {
-  /**
-   * example: path.join(__dirname+'/media')
-   * note that this location will be relative to the compiled file location
-   */
+  /** Directory for uploaded files. Relative paths use the process working directory. */
   localFolderPath: string;
 
-  /**
-   * Minimum amount of free bytes available to allow saving files
-   * Defaults to 100MB
-   */
+  /** Minimum free disk space, in bytes, checked before each upload. Defaults to 100 MiB. */
   minFreeBytes?: number;
 };
 

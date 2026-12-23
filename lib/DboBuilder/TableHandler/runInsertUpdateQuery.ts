@@ -97,22 +97,23 @@ export const runInsertUpdateQuery = async (args: RunInsertUpdateQueryArgs) => {
   )
     throw new Error(`Mutation metadata conflicts with a column on ${name}`);
   const returningSelectKeyRemap = new Map<string, string>();
+  /* Captured mutations already supply complete rows to hooks and postValidate. */
+  const needsFullRow = !needsCapture && !!rule?.postValidate;
   const query = `${queryWithRLS}
     RETURNING ${[
-      `${tableHandler.escapedName}.*`,
+      needsFullRow && `${tableHandler.escapedName}.*`,
       ...(needsCapture ?
         [`${getMutationRowKeyQuery(tableHandler)} AS ${MUTATION_METADATA.rowKey}`]
       : []),
       getSelectItemQuery(
         returningSelectItems
           .map((item, index) => {
-            /** Skip if exists in 'returning *'  */
             if (item.type === "column" && asName(item.alias) === item.getQuery()) {
               if (!tableHandler.columnSet.has(item.alias)) {
                 throw new Error(`Returning column ${item.alias} does not exist in table ${name}`);
               }
               returningSelectKeyRemap.set(item.alias, item.alias);
-              return;
+              return needsFullRow ? undefined : item;
             }
             const newAlias = RETURNING_ALIAS_PREFIX + index;
             if (tableHandler.columnSet.has(newAlias)) {

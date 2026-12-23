@@ -3,14 +3,8 @@
   <head>
     <title>Prostgles</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <!-- <script src="https://unpkg.com/socket.io-client@2.3.1/dist/socket.io.slim.js" type="text/javascript"></script> -->
-
     <script
-      src="https://unpkg.com/socket.io-client@latest/dist/socket.io.min.js"
-      type="text/javascript"
-    ></script>
-    <script
-      src="https://unpkg.com/prostgles-client@latest/dist/index.js"
+      src="https://unpkg.com/prostgles-client@latest/dist/index.umd.js"
       type="text/javascript"
     ></script>
   </head>
@@ -32,23 +26,8 @@
       // 	// 	type: "text/plain",
       // 	// }))
       // })
-      const log = console.log;
-
-      //	wss://prostgles.com
-      const socket = io({ path: "/teztz/s", reconnect: true });
-
-      // socket.on("connected", () => {
-      // 	log("Client connected.")
-      // });
-      // socket.on("connect", () => {
-      // 	log("Client connect.")
-      // });
-      // socket.on("connect_failed", (err) => {
-      // 	log("connect_failed", err)
-      // })
-
       prostgles({
-        socket,
+        socketOptions: { path: "/teztz/s" },
         onReconnect: (socket) => {
           console.log(1111);
           if (document.body.querySelector(".d3")) {
@@ -57,7 +36,8 @@
           }
           // window.location.reload();
         },
-        onReady: async (db, methods) => {
+      }).then(
+        ({ db, socket }) => {
           console.log("onReady");
           try {
             window.db = db;
@@ -105,7 +85,7 @@
             console.error(e);
           }
         },
-      });
+      );
     </script>
   </body>
 </html>

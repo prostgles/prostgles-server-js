@@ -19,11 +19,12 @@ export const testTableHookRecursion = async (db: DB) => {
       const schema = `hook_recursion_${randomUUID().replaceAll("-", "")}`;
       const table = `${schema}.records`;
       const otherTable = `${schema}.other_records`;
-      const tableHooks: TableHooks = { [table]: {}, [otherTable]: {} };
+      const documents = `${schema}.documents`;
+      const tableHooks: TableHooks = { [table]: {}, [otherTable]: {}, [documents]: {} };
       const setHooks = async (hooks: TableHooks) => {
-        for (const name of [table, otherTable]) {
+        for (const [name, currentHooks] of Object.entries(tableHooks)) {
           Object.assign(
-            tableHooks[name]!,
+            currentHooks,
             {
               afterEach: undefined,
               afterAll: undefined,
@@ -40,6 +41,9 @@ export const testTableHookRecursion = async (db: DB) => {
         await db.none(`CREATE SCHEMA ${schema};
         CREATE TABLE ${table} (id INTEGER, value INTEGER, payload JSONB, amount BIGINT DEFAULT 9007199254740992, location GEOMETRY(Point, 4326) DEFAULT ST_GeomFromText('POINT(1 2)', 4326));
         CREATE TABLE ${otherTable} (id INTEGER, value INTEGER);
+        CREATE SEQUENCE ${schema}.decodes;
+        CREATE DOMAIN ${schema}.metadata AS jsonb CHECK (nextval('${schema}.decodes') > 0);
+        CREATE TABLE ${documents} (id INTEGER, title TEXT, metadata ${schema}.metadata, payload JSON);
         INSERT INTO ${table} (id, value) VALUES (1, 0), (2, 0), (3, 0);
         INSERT INTO ${otherTable} VALUES (2, 0);`);
         instance = await prostgles({
@@ -50,6 +54,48 @@ export const testTableHookRecursion = async (db: DB) => {
           onReady: () => {},
         });
         const dbo = instance.db as DBHandlerServerInternal;
+
+        await t.test("mutation capture decodes each composite row only once", async () => {
+          await setHooks({
+            [documents]: {
+              afterEach: [{ commands: { update: 1 }, validate: () => {} }],
+            },
+          });
+          /* Updating only the title leaves the domain check to count composite decodes. */
+          await db.none(`INSERT INTO ${documents} VALUES (1, 'a', '{}'), (2, 'b', '{}');
+            ALTER SEQUENCE ${schema}.decodes RESTART`);
+          await dbo[documents]!.update({}, { title: "updated" });
+          const { decodes } = await db.one<{ decodes: number }>(
+            `SELECT last_value::int AS decodes FROM ${schema}.decodes`,
+          );
+          assert.equal(decodes, 2);
+        });
+
+        await t.test("changedFields skips JSON conversion for untracked columns", async () => {
+          /* PostgreSQL accepts this escape in json, but rejects it in jsonb. */
+          await db.none(`INSERT INTO ${documents} (id, payload) VALUES (3, '"\\u0000"')`);
+          const titles: string[] = [];
+          await setHooks({
+            [documents]: {
+              afterEach: [
+                {
+                  commands: { update: 1 },
+                  changedFields: ["title"],
+                  validate: ({ row }) => {
+                    titles.push(row.title);
+                  },
+                },
+              ],
+            },
+          });
+          const updated = await dbo[documents]!.update(
+            { id: 3 },
+            { title: "new" },
+            { returning: ["id"] },
+          );
+          assert.deepEqual(updated, [{ id: 3 }]);
+          assert.deepEqual(titles, ["new"]);
+        });
 
         await t.test(
           "captured mutation errors identify the original SQL before internal setup",
@@ -791,6 +837,19 @@ export const testTableHookRecursion = async (db: DB) => {
                 [readOnlyTable],
               );
               assert.equal(count, 0);
+
+              /* Plain writes must not read unrequested columns via RETURNING *. */
+              await db.none(`GRANT SELECT (id), INSERT, UPDATE ON ${otherTable} TO ${readerRole}`);
+              await instance!.db.tx(async (dbx, tx) => {
+                await tx.none(`SET LOCAL ROLE ${readerRole}`);
+                await dbx[otherTable]!.insert!({ id: 910, value: 1 });
+                const rows = await dbx[otherTable]!.update!(
+                  { id: 910 },
+                  { value: 2 },
+                  { returning: ["id"] },
+                );
+                assert.deepEqual(rows, [{ id: 910 }]);
+              });
             } finally {
               await reader?.destroy();
               await db.none(`DROP TABLE IF EXISTS ${readOnlyTable};

@@ -95,56 +95,31 @@ export const parseFilterItem = (
     return { condition, columnsUsed };
   }
 
-  // const fKey: string = filterKeys[0]!;
   const [firstFilterKey, firstFilterValue] = firstFilterEntry;
-  let selItem: SelectItemValidated | undefined;
-  if (select) {
-    selItem = select.find((s) => firstFilterKey === s.alias);
-  }
   let rightF = firstFilterValue;
 
-  const validateSelectedItemFilter = (selectedItem: SelectItemValidated | undefined) => {
-    const fields = selectedItem?.fields;
-    if (Array.isArray(fields) && fields.length) {
-      const dissallowedFields = fields.filter((fname) => !allowedColumnNames.includes(fname));
-      if (dissallowedFields.length) {
-        throw new Error(
-          `Invalid/disallowed columns found in filter: ${dissallowedFields.join(", ")}`,
-        );
-      }
-    }
-  };
-  const getLeftQ = (selItm: SelectItemValidated) => {
-    validateSelectedItemFilter(selItem);
-    if (selItm.type === "function" || selItm.type === "aggregation") return selItm.getQuery();
-    return selItm.getQuery(tableAliasRaw);
-  };
-
-  /**
-   * Parsed left side of the query
-   */
-  let leftQ: string | undefined; // = asName(selItem.alias);
-
-  /* 
-    Select item not found. 
-    Check if dot/json notation. Build obj if necessary 
-    */
-  const dot_notation_delims = ["->", "."];
+  /* An exact alias takes precedence over dot notation and JSON paths. */
+  const exactMatch = select?.find(({ alias }) => firstFilterKey === alias);
+  let selItem =
+    exactMatch ?? select?.find(({ alias }) => matchesFilterPath({ key: firstFilterKey, alias }));
   if (!selItem) {
-    /* See if dot notation. Pick the best matching starting string */
-    if (select) {
-      selItem = select.find((s) =>
-        dot_notation_delims.find((delimiter) => firstFilterKey.startsWith(s.alias + delimiter)),
-      );
-      validateSelectedItemFilter(selItem);
-    }
-    if (!selItem) {
-      return makeError(
-        "Bad filter. Could not match to a column or alias or dot notation" +
-          select?.map((s) => s.alias).join(", "),
-      );
-    }
+    return makeError(
+      "Bad filter. Could not match to a column or alias or dot notation" +
+        select?.map((s) => s.alias).join(", "),
+    );
+  }
 
+  const disallowedFields = selItem.fields.filter((field) => !allowedColumnNames.includes(field));
+  if (disallowedFields.length) {
+    throw new Error(`Invalid/disallowed columns found in filter: ${disallowedFields.join(", ")}`);
+  }
+
+  let leftQ =
+    selItem.type === "function" || selItem.type === "aggregation" ?
+      selItem.getQuery()
+    : selItem.getQuery(tableAliasRaw);
+
+  if (!exactMatch) {
     let remainingStr = firstFilterKey.slice(selItem.alias.length);
 
     /* Is json path spec */
@@ -157,8 +132,6 @@ export const parseFilterItem = (
         remainingStr = remainingStr.slice(0, -matchingOperand.length - 1);
         rightF = { [matchingOperand]: rightF };
       }
-
-      leftQ = getLeftQ(selItem);
 
       /**
        * get json path separators. Expecting -> to come first
@@ -206,8 +179,6 @@ export const parseFilterItem = (
       will transform into { col: { $ilike: ['text'] } }
     */
     } else if (remainingStr.startsWith(".")) {
-      leftQ = getLeftQ(selItem);
-
       const getSep = (fromIdx = 0) => {
         const idx = remainingStr.slice(fromIdx).indexOf(".");
         if (idx > -1) return fromIdx + idx;
@@ -239,8 +210,6 @@ export const parseFilterItem = (
       // console.trace(141, select, selItem, remainingStr)
       makeError("Bad filter. Could not find the valid col name or alias or col json path");
     }
-  } else {
-    leftQ = getLeftQ(selItem);
   }
 
   if (!leftQ) {
@@ -262,6 +231,14 @@ export const parseFilterItem = (
     return makeError((e as Error).message);
   }
 };
+
+type FilterKeyArgs = { key: string; alias: string };
+
+export const matchesFilterKey = (args: FilterKeyArgs) =>
+  args.key === args.alias || matchesFilterPath(args);
+
+const matchesFilterPath = ({ key, alias }: FilterKeyArgs) =>
+  key.startsWith(alias + ".") || key.startsWith(alias + "->");
 
 // ensure pgp is not NULL!!!
 // const asValue = v => v;// pgp.as.value;

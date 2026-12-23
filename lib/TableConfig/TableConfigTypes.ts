@@ -12,34 +12,40 @@ import type { Join } from "../ProstglesTypes";
 import type { TableSchema } from "../DboBuilder/DboBuilderTypes";
 import type { SyncConfig } from "../PublishParser/PublishParser";
 
+/** Display hints returned by `getColumns`. Use database constraints to enforce value limits. */
 export type ColExtraInfo = {
   min?: string | number;
   max?: string | number;
   hint?: string;
 };
 
+/** Translated display text keyed by language ID. Label lookup falls back to `en`. */
 export type LangToTranslation = Record<string, string>;
 
+/** Shared options for managed tables, including joins, permissions and database triggers. */
 export type BaseTableDefinition = {
-  /**
-   * Relationships generated from the completed schema on each rebuild.
-   * */
+  /** Builds relationships from the completed table and view metadata on each schema rebuild. */
   getJoins?: (tables: TableSchema[]) => Join[];
   /**
-   * Set false to reject multi-hop paths containing this table, including either endpoint. Direct joins remain allowed.
-   * */
+   * Controls whether a join path with multiple hops may include this table, even as an endpoint.
+   * Set to `false` to allow only direct joins.
+   */
   allowMultiHopJoins?: boolean;
+  /** Display metadata returned by `getInfo`. */
   info?: {
     label?: string | LangToTranslation;
   };
+  /** Drops the table and its dependent objects before recreating it. Existing data is lost. */
   dropIfExistsCascade?: boolean;
+  /** Drops and recreates the table during setup. Existing data is lost. */
   dropIfExists?: boolean;
+  /** Identifies rows and tracks changes for clients using `sync`. */
   syncConfig?: SyncConfig;
   /**
-   * Limits client publishing without granting access. false disables an operation.
-   * Reject explicit publish conflicts and restrict wildcard/inferred permissions.
-   * Excluded fields also apply to update.dynamicFields; forcedData and table hooks remain trusted.
-   * Does not affect trusted server writes.
+   * Caps client permissions for this table. Set an operation to `false` to disable it.
+   * Conflicting explicit grants fail. Wildcard and inferred grants are narrowed automatically.
+   * Excluded fields also apply to `update.dynamicFields`. Server writes, `forcedData` and table
+   * hooks remain trusted.
    */
   publishRestrictions?: {
     select?: false;
@@ -48,35 +54,30 @@ export type BaseTableDefinition = {
     delete?: false;
   };
 
+  /** PostgreSQL triggers keyed by function name. Prostgles creates one trigger per action. */
   triggers?: {
     [triggerName: string]: {
-      /** Defaults to the current schema when omitted. */
+      /** Schema for the trigger function. Defaults to the current schema. */
       functionSchema?: string;
-      /**
-       * Use "before" when you need to change the data before the action
-       */
+      /** When the trigger fires. Use `"before"` to change a row before PostgreSQL writes it. */
       type: "before" | "after" | "instead of";
       actions: ("insert" | "update" | "delete" | "truncate")[];
+      /** Runs the trigger once per SQL statement or once per affected row. */
       forEach: "statement" | "row";
       /**
+       * PL/pgSQL body of the trigger function. For `after` statement triggers on tables,
+       * `old_table` contains deleted or updated rows and `new_table` contains inserted or
+       * updated rows. Neither is available for `truncate`.
+       *
        * @example
-       * DECLARE
-          x_rec record;
-        BEGIN
-            raise notice '=operation: % =', TG_OP;
-            IF (TG_OP = 'UPDATE' OR TG_OP = 'DELETE') THEN
-                FOR x_rec IN SELECT * FROM old_table LOOP
-                    raise notice 'OLD: %', x_rec;
-                END loop;
-            END IF;
-            IF (TG_OP = 'INSERT' OR TG_OP = 'UPDATE') THEN
-                FOR x_rec IN SELECT * FROM new_table LOOP
-                    raise notice 'NEW: %', x_rec;
-                END loop;
-            END IF;
-
-            RETURN NULL;
-        END;
+       * ```sql
+       * BEGIN
+       *   IF TG_OP = 'UPDATE' THEN
+       *     RAISE NOTICE 'Updated % rows', (SELECT count(*) FROM new_table);
+       *   END IF;
+       *   RETURN NULL;
+       * END;
+       * ```
        */
       query: string;
     };
@@ -84,7 +85,9 @@ export type BaseTableDefinition = {
 };
 
 type LookupTableDefinition<LANG_IDS> = BaseTableDefinition & {
+  /** Creates a lookup table with a text primary key named `id`. */
   isLookupTable: {
+    /** Rows keyed by ID. Extra properties become text columns, such as localized labels. */
     values: {
       [id_value: string]:
         | {}
@@ -95,65 +98,63 @@ type LookupTableDefinition<LANG_IDS> = BaseTableDefinition & {
   };
 };
 
+/** Display metadata shared by column definitions. */
 export type BaseColumn<LANG_IDS> = {
-  /**
-   * Will add these values to .getColumns() result
-   */
+  /** Extra metadata returned by `getColumns`. */
   info?: ColExtraInfo;
 
+  /** Display name or translations keyed by language ID. */
   label?: string | Partial<{ [lang_id in keyof LANG_IDS]: string }>;
 };
 
 type SQLDefColumn = {
-  /**
-   * Raw sql statement used in creating/adding column
-   */
+  /** SQL following the column name, including the type and any inline constraints. */
   sqlDefinition?: string;
 };
 
+/** Default value and nullability options for managed columns. */
 export type BaseColumnTypes = {
+  /** Value used when an insert omits this column. JSONB defaults must satisfy the schema. */
   defaultValue?: string | number | boolean | Record<string, any>;
+  /** Allows SQL `NULL`. Managed columns are required by default. */
   nullable?: boolean;
 };
 
 type TextColumn = BaseColumnTypes & {
   isText: true;
-  /**
-   * Value will be trimmed before update/insert
-   */
+  /** Trims surrounding whitespace before inserts and updates and adds a database check. */
   trimmed?: boolean;
 
-  /**
-   * Value will be lower cased before update/insert
-   */
+  /** Converts text to lowercase before inserts and updates and adds a database check. */
   lowerCased?: boolean;
 };
 
+/**
+ * Defines a JSONB column and its validation schema. Use `jsonbSchemaType` as shorthand
+ * for an object schema or `jsonbSchema` for a complete schema.
+ */
 export type JSONBColumnDef = BaseColumnTypes &
   (
     | {
+        /** Schema used to validate stored JSON values and infer their TypeScript type. */
         jsonbSchema: JSONB.JSONBSchema;
         jsonbSchemaType?: undefined;
       }
     | {
         jsonbSchema?: undefined;
+        /** Field definitions for a JSON object. Equivalent to `jsonbSchema: { type: fields }`. */
         jsonbSchemaType: JSONB.ObjectType["type"];
       }
   );
 
-/**
- * Allows referencing media to this table.
- * Requires this table to have a primary key AND a valid fileTable config
- */
+/** Describes file references for a row. Configure file uploads through `fileTable`. */
 type MediaColumn = {
   name: string;
   label?: string;
   files: "one" | "many";
 } & (
   | {
-      /**
-       * https://developer.mozilla.org/en-US/docs/Web/HTML/Attributes/accept
-       */
+      /** Accepted MIME types or groups, such as `image/*`. */
       allowedContentType?: Record<
         Partial<"audio/*" | "video/*" | "image/*" | "text/*" | ALLOWED_CONTENT_TYPE>,
         1
@@ -165,14 +166,10 @@ type MediaColumn = {
 );
 
 type ReferencedColumn = BaseColumnTypes & {
-  /**
-   * Will create a lookup table that this column will reference
-   */
+  /** Creates a text foreign key to a column in an existing table. */
   references?: {
     tableName: string;
-    /**
-     * Defaults to id
-     */
+    /** Referenced column. Defaults to `id`. */
     columnName?: string;
     onDelete?: "CASCADE" | "SET NULL" | "RESTRICT" | "NO ACTION" | "SET DEFAULT";
     onUpdate?: "CASCADE" | "SET NULL" | "RESTRICT" | "NO ACTION" | "SET DEFAULT";
@@ -180,11 +177,13 @@ type ReferencedColumn = BaseColumnTypes & {
 };
 
 type Enum<T extends string | number = any> = {
+  /** Allowed values for this column. All-numeric lists use `NUMERIC`, otherwise `TEXT`. */
   enum: T[] | readonly T[];
   nullable?: boolean;
   defaultValue?: T;
 };
 
+/** Definition for one column. A string supplies raw SQL after the column name. */
 export type ColumnConfig<LANG_IDS = { en: 1 }> =
   | string
   | StrictUnion<
@@ -193,6 +192,7 @@ export type ColumnConfig<LANG_IDS = { en: 1 }> =
           (SQLDefColumn | ReferencedColumn | TextColumn | JSONBColumnDef | Enum))
     >;
 
+/** Column definitions indexed by kind, for example `ColumnConfigs["jsonb"]`. */
 export type ColumnConfigs<LANG_IDS = { en: 1 }> = {
   sql: string | (BaseColumn<LANG_IDS> & SQLDefColumn);
   media: BaseColumn<LANG_IDS> & MediaColumn;
@@ -205,25 +205,31 @@ export type ColumnConfigs<LANG_IDS = { en: 1 }> = {
 type ConstraintType = "PRIMARY KEY" | "UNIQUE" | "CHECK" | "FOREIGN KEY";
 
 /**
- * Each column definition cannot reference to tables that appear later in the table definition.
- * These references should be specified in constraints property
+ * Defines a PostgreSQL table and its constraints, indexes and lifecycle callbacks.
+ * Use `constraints` for foreign keys that reference tables declared later.
  */
 export type TableDefinition<LANG_IDS = { en: 1 }> = BaseTableDefinition & {
+  /**
+   * Runs after the schema is applied and before `createContext`. Return `onUnmount` to
+   * release resources before reinitialization or shutdown.
+   */
   onMount?: (params: {
     dbo: DBHandlerServerInternal;
     _db: DB;
   }) => MaybePromise<void | { onUnmount: () => void }>;
+  /** Managed columns keyed by name. Use a migration to drop or rename a column. */
   columns?: {
     [column_name: string]: ColumnConfig<LANG_IDS>;
   };
   /**
-   * Allowed row variants, enforced by a CHECK constraint and emitted as a generated union.
-   * Nullable configured columns omitted from a variant must be NULL; other columns are unchanged.
-   * Supports literals, { enum: [...] }, { $ne: null }, and {} to leave a column unconstrained.
-   * Nested filters are not supported.
-   * Non-null literals support text/varchar, boolean, and PostgreSQL types read as numbers.
+   * Allowed row shapes enforced by a `CHECK` constraint and emitted as a TypeScript union.
+   * Omitted nullable columns must be `NULL`. Other omitted columns remain unchanged.
+   * Use a literal, `{ enum: [...] }`, `{ $ne: null }` or `{}` for an unrestricted column.
+   * Non-null literals support text, varchar, boolean and types read as numbers.
+   * Nested filters are unsupported.
    */
   check?: TableCheck;
+  /** Table constraints as SQL fragments or a map of constraint names to definitions. */
   constraints?:
     | string[]
     | {
@@ -231,12 +237,10 @@ export type TableDefinition<LANG_IDS = { en: 1 }> = BaseTableDefinition & {
           | string
           | {
               type: ConstraintType;
+              /** Requests replacement of a named constraint. Currently ignored during setup. */
               dropIfExists?: boolean;
               /**
-               * E.g.:
-               * columnName
-               * col1, col2
-               * col1 > col3
+               * SQL inside the constraint's parentheses, such as `customer_id, name` for `UNIQUE`.
                */
               content: string;
             };
@@ -252,27 +256,24 @@ export type TableDefinition<LANG_IDS = { en: 1 }> = BaseTableDefinition & {
       };
 
   /**
-   * Similar to unique constraints but expressions are allowed inside definition
+   * Rebuilds configured indexes during setup unless an index sets `replace` explicitly.
+   * This also applies to non-unique indexes.
    */
   replaceUniqueIndexes?: boolean;
+  /** PostgreSQL indexes keyed by index name. Changed definitions are rebuilt automatically. */
   indexes?: {
     [index_name: string]: {
-      /**
-       * If true then will drop any existing index with this name
-       * Overrides replaceUniqueIndexes
-       */
+      /** Forces recreation of this index even if unchanged. Overrides `replaceUniqueIndexes`. */
       replace?: boolean;
 
       /**
-       * Causes the system to check for duplicate values in the table when the index is created (if data already exist) and each time data is added.
-       * Attempts to insert or update data which would result in duplicate entries will generate an error.
+       * Enforces uniqueness for rows covered by this index. Existing duplicates prevent creation.
        */
       unique?: boolean;
 
       /**
-       * When this option is used, PostgreSQL will build the index without taking any locks that prevent
-       * concurrent inserts, updates, or deletes on the table; whereas a standard index build locks out writes (but not reads) on the table until it's done.
-       * There are several caveats to be aware of when using this option — see Building Indexes Concurrently.
+       * Builds the index while allowing writes. Create it separately before running migrations
+       * that would need to build it inside a transaction.
        */
       concurrently?: boolean;
 
@@ -281,43 +282,33 @@ export type TableDefinition<LANG_IDS = { en: 1 }> = BaseTableDefinition & {
        */
       // on?: string;
 
-      /**
-       * Column list
-       * @example: col1, col2
-       */
+      /** Comma-separated SQL columns or expressions to index, such as `id, lower(name)`. */
       columns: string;
 
-      /**
-       * Where clause without the "where"
-       * Used to create a partial index. A partial index is an index that contains entries for only a portion of a table
-       * Another possible application is to use WHERE with UNIQUE to enforce uniqueness over a subset of a table
-       */
+      /** Predicate for a partial index, without `WHERE`. Only matching rows are indexed. */
       where?: string;
 
-      /**
-       * The name of the index method to be used.
-       * Choices are btree, hash, gist, and gin. The default method is btree.
-       */
+      /** Index access method. Defaults to `btree`. */
       using?: "btree" | "hash" | "gist" | "gin";
     };
   };
 };
 
+/** Defines a PostgreSQL view. Prostgles creates views after tables, in declaration order. */
 export type ViewDefinition = Pick<
   TableDefinition,
   "info" | "getJoins" | "allowMultiHopJoins" | "publishRestrictions" | "triggers" | "onMount"
 > & {
   /**
-   * SELECT or WITH query defining a PostgreSQL view. Use its dbo identifier as the key,
-   * e.g. active_projects or reports."Active Projects".
-   * Views are applied after tables, in declaration order. PostgreSQL's CREATE OR REPLACE
-   * rules apply to updates. Use a migration to rename, remove or retype output columns.
-   * An explicit WITH CHECK OPTION updates the check. Omitted view options are preserved.
+   * `SELECT` or `WITH` query for the view. Use the view's `dbo` identifier as the config key.
+   * PostgreSQL's `CREATE OR REPLACE` rules apply. Use a migration to rename, remove or retype
+   * output columns. Omitted options are preserved, including `WITH CHECK OPTION`.
    */
   view: string;
   isLookupTable?: never;
 };
 
+/** Tables, lookup tables and views managed during initialization, keyed by their `dbo` names. */
 export type TableConfig<LANG_IDS = { en: 1 }> = {
   [table_name: string]:
     | StrictUnion<TableDefinition<LANG_IDS> | ViewDefinition>

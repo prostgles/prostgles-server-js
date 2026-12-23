@@ -15,7 +15,7 @@ type ExpressInternalRouter = {
     path: undefined;
     keys?: any[];
     route?: {
-      path?: string;
+      path?: Parameters<Express["route"]>[0];
       methods?: {
         get?: boolean;
         post?: boolean;
@@ -35,7 +35,8 @@ export type RestApiConfig = {
   expressApp: e.Express;
 
   /**
-   * Defaults to "/api"
+   * Base path for the REST endpoints. Set it explicitly, for example `/api`.
+   * Route registration currently uses the supplied value directly.
    */
   path?: string;
 };

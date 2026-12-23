@@ -5,7 +5,8 @@ const raiseException = (err: string) => `
 IF (context->'silent')::BOOLEAN = TRUE THEN
   RETURN FALSE;
 ELSE
-  RAISE EXCEPTION ${err} USING HINT = path, COLUMN = colname, TABLE = tablename, CONSTRAINT = 'validate_jsonb_schema: ' || jsonb_pretty(jsonb_schema::JSONB);
+  RAISE EXCEPTION ${err} USING HINT = path, COLUMN = colname, TABLE = tablename,
+    CONSTRAINT = '${VALIDATE_SCHEMA_FUNCNAME}';
 END IF;
 `;
 
@@ -38,7 +39,8 @@ DECLARE
   array_element RECORD;
   obj_key_val RECORD;
   schema JSONB;
-  path text;
+  /* Recursive checks and failed oneOf branches must not retain copies of the payload. */
+  path text := 'Path: ' || array_to_string(checked_path, '.');
   allowed_types text[] = '{${JSONB_DATA_TYPES.join(",")}}';
   typeStr TEXT = NULL; 
   optional boolean;
@@ -76,20 +78,9 @@ DECLARE
   extra_keys TEXT[];
 
   /* Used for oneOf schema errors */
-  v_state   TEXT;
-  v_msg     TEXT;
-  v_detail  TEXT;
-  v_hint    TEXT;
-  v_context TEXT;
   v_one_of_errors TEXT;
 
 BEGIN
-  path = concat_ws(', ', 
-    'Path: ' || array_to_string(checked_path, '.'), 
-    'Data: ' || data::TEXT, 
-    'JSONBSchema: ' || schema::TEXT
-  );
-
   IF length(jsonb_schema) = 0 THEN
     ${raiseException(`'Empty schema. %', path`)}
   END IF;
@@ -328,34 +319,15 @@ BEGIN
       /* Ignore exceptions in case the last schema will match */
       EXCEPTION WHEN others THEN
 
-        GET STACKED DIAGNOSTICS
-          v_state   = returned_sqlstate,
-          v_msg     = message_text,
-          v_detail  = pg_exception_detail,
-          v_hint    = pg_exception_hint,
-          v_context = pg_exception_context;
-
-        /* Ignore duplicate errors */
-        IF v_one_of_errors IS NULL OR v_one_of_errors NOT ilike '%' || v_msg || '%' THEN
-          v_one_of_errors = concat_ws(
-            E'\n\n', 
-            v_one_of_errors,  
-            concat_ws(
-              ', ', 
-              'Schema index ' || sub_schema.idx::TEXT || ' error:', 
-              'state: ' || v_state, 
-              'message: ' || v_msg,
-              'detail: ' || v_detail,
-              'hint: ' || v_hint
-              -- 'context: ' || v_context
-            )
-          );
+        /* Each validation message already includes its field path. */
+        IF v_one_of_errors IS NULL OR strpos(v_one_of_errors, SQLERRM) = 0 THEN
+          v_one_of_errors = concat_ws(E'\n', v_one_of_errors, 'Schema index ' || sub_schema.idx || ': ' || SQLERRM);
         END IF;
       END;
 
     END LOOP;
 
-    ${raiseException(`E'No oneOf schemas matching:\n  % ), %', v_one_of_errors, path`)}  
+    ${raiseException(`E'No oneOf schemas matching. %\n%', path, v_one_of_errors`)}
     
   /* tuple: [FieldType, FieldType, ...] */
   ELSIF schema ? 'tuple' THEN

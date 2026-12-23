@@ -274,9 +274,9 @@ export const runClientMethod = async function (
   }
   const reqArgs = validation.data;
   const { name, input } = reqArgs;
-  const allowedFunctions = await this.publishParser?.getAllowedFunctions(clientReq, undefined);
-
-  const functionDefinition = allowedFunctions?.get(name);
+  const { methods, publishParams } =
+    (await this.publishParser?.getAllowedFunctions(clientReq, undefined)) ?? {};
+  const functionDefinition = methods?.get(name);
   if (!functionDefinition?.run) {
     throw "Disallowed/missing function " + JSON.stringify(name);
   }
@@ -287,8 +287,6 @@ export const runClientMethod = async function (
   }
 
   if (inputSchema) {
-    if (!this.publishParser) throw new Error("Publish parser is not initialized");
-    const publishParams = await this.publishParser.getPublishParams(clientReq, undefined);
     const { clientDb } = await this.getClientDBHandlers(clientReq, undefined);
     const fields = await getValidatedFunctionInputFields(
       inputSchema,

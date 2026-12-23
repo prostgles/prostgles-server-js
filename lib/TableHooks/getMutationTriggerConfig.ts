@@ -5,6 +5,8 @@ import { asValue } from "../PubSubManager/PubSubManagerUtils";
 import { MUTATION_TRIGGER_PREFIX } from "../TableConfig/managedTriggerNames";
 import type { BaseTableDefinition } from "../TableConfig/TableConfigTypes";
 
+export const MUTATION_TRACKED_COLUMNS = "prostgles.mutation_tracked_columns";
+
 /** Stable definitions let instances with different hooks share the same triggers. */
 export const getMutationTriggerConfig = (
   table: Pick<TableHandler, "tableOrViewInfo" | "column_names">,
@@ -13,11 +15,13 @@ export const getMutationTriggerConfig = (
   const functionName = MUTATION_TRIGGER_PREFIX + md5(JSON.stringify([functionSchema, tableName]));
   const scope = `COALESCE(operation_id, '') = '' OR pg_trigger_depth() <> 1
     OR TG_RELID::text IS DISTINCT FROM current_setting('prostgles.mutation_table', true)`;
-  // Compare individual columns to distinguish SQL NULL from a JSON null value.
+  /* Skip untracked values before converting to JSONB. Older callers omit the list
+     and need all columns compared. SQL NULL and JSON null must remain distinct. */
   const changedFields = `array_remove(ARRAY[${table.column_names
     .map(
       (column) =>
-        `CASE WHEN to_jsonb(NEW.${asName(column)}) IS DISTINCT FROM to_jsonb(OLD.${asName(column)}) THEN ${asValue(column)} END`,
+        `CASE WHEN (tracked_columns ? ${asValue(column)}) IS FALSE THEN NULL
+          WHEN to_jsonb(NEW.${asName(column)}) IS DISTINCT FROM to_jsonb(OLD.${asName(column)}) THEN ${asValue(column)} END`,
     )
     .join(", ")}]::text[], NULL)`;
   return {
@@ -54,10 +58,13 @@ export const getMutationTriggerConfig = (
       actions: ["update"],
       forEach: "row",
       query: `<<capture>>
-      DECLARE operation_id text := current_setting('prostgles.mutation_id', true);
+      DECLARE
+        operation_id text := current_setting('prostgles.mutation_id', true);
+        tracked_columns jsonb;
       BEGIN
         IF ${scope} OR current_setting('prostgles.mutation_changed_fields', true) IS DISTINCT FROM 'true'
         THEN RETURN NULL; END IF;
+        tracked_columns := nullif(current_setting('${MUTATION_TRACKED_COLUMNS}', true), '')::jsonb;
         INSERT INTO pg_temp.prostgles_mutation_outbox (operation_id, command, row_text, changed_fields)
         VALUES (capture.operation_id, 'update', NEW::text, ${changedFields});
         RETURN NULL;
@@ -65,10 +72,3 @@ export const getMutationTriggerConfig = (
     },
   };
 };
-
-export const needsChangedFields = (table: TableHandler) =>
-  [
-    ...(table.hooks?.afterEach ?? []),
-    ...(table.hooks?.afterAll ?? []),
-    ...(table.hooks?.afterCommit ?? []),
-  ].some((hook) => hook.commands.update && hook.changedFields !== undefined);

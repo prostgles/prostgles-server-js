@@ -64,11 +64,11 @@ export type OnCommitCallback<DBO = DBHandlerServerInternal> = (args: {
 export type OnCommit<DBO = DBHandlerServerInternal> = (callback: OnCommitCallback<DBO>) => void;
 
 export type TransactionCallbacks<DBO = DBHandlerServerInternal> = {
-  /** Awaited after the outer transaction commits. Errors are logged. */
+  /** Registers work to run after the outer transaction commits. Callback errors are logged. */
   onCommit: OnCommit<DBO>;
   /**
-   * Awaited after the outer transaction rejects. Errors are logged.
-   * A failed COMMIT acknowledgement may have committed; verify state before destructive cleanup.
+   * Registers work to run if the outer transaction rejects. Callback errors are logged.
+   * If COMMIT acknowledgement failed, verify the outcome before destructive cleanup.
    */
   onRollback: OnCommit<DBO>;
 };
@@ -104,28 +104,37 @@ export type ValidateRowArgsCommon<
     }
 );
 
+/** Hook that can validate or replace pending data before an insert or update. */
 export type BeforeEachTsTrigger<R, DBX, Context = undefined> = {
   commands: Partial<Record<"insert" | "update", 1>>;
   /**
-   * Will only run this trigger if the insert/update provides non null values for these fields.
+   * Input fields that activate the hook. Any listed field with a value other than `undefined`
+   * qualifies, including `null` and unchanged values.
    */
   changedFields?: (keyof R)[];
+  /**
+   * Checks pending data. Return `row` to replace it and optionally pass `hookContext` to the
+   * next hook. Throw to reject the write.
+   */
   validate: (
     params: ValidateBeforeRowArgsCommon<R, DBX> &
       TransactionCallbacks<DBX> & {
         localParams: undefined | LocalParams;
+        /** Data passed from the previous `beforeEach` hook for this input. */
         hookContext: AnyObject | undefined;
         context: Context;
       },
   ) => MaybePromise<void | { row: Partial<R>; hookContext?: AnyObject }>;
 };
 
+/** Validates each affected row after SQL runs. Throwing rolls back the write. */
 export type AfterEachTsTrigger<R, DBX, Context = undefined, InputDataType = R> = {
   commands: Partial<Record<"insert" | "update" | "delete", 1>>;
-  /** Skip only this hook when it is already in the hook ancestry. Defaults to false. */
+  /** Prevents this hook from triggering itself through nested writes. Defaults to `false`. */
   preventRecursion?: boolean;
   /**
-   * On updates, runs only when a listed column actually changes. Inserts and deletes always qualify.
+   * Columns to compare on updates. Changes to any listed column qualify.
+   * Inserts and deletes always qualify.
    */
   changedFields?: (keyof R)[];
   validate: (
@@ -138,12 +147,7 @@ export type AfterEachTsTrigger<R, DBX, Context = undefined, InputDataType = R> =
 };
 
 export type ValidateRowsArgsCommon<R = AnyObject, DBX = DBHandlerServerInternal> = {
-  /**
-   * The rows that were inserted/updated/deleted
-   * For delete the rows are the ones that were deleted (before delete)
-   * For insert the rows are the ones that were inserted (after insert)
-   * For update the rows are the ones that were updated (after update)
-   */
+  /** Affected rows after insert or update, or their state before deletion. */
   rows: R[];
   dbx: DBX;
   tx: pgPromise.ITask<{}> | DB;
@@ -154,25 +158,24 @@ export type ValidateRowsArgsCommon<R = AnyObject, DBX = DBHandlerServerInternal>
     }
   | {
       command: "insert";
-      /**
-       * The data that was used to insert the rows.
-       */
+      /** Input for the entire insert, including rows handled by other hooks. */
       data: R[];
     }
   | {
       command: "update";
-      /**
-       * The data that was used to update the rows.
-       */
+      /** Input for the entire update, even if only some rows matched this hook. */
       data: Partial<R>[];
     }
 );
 
+/** Validates a batch of affected rows after the per-row hooks in the same transaction. */
 export type AfterAllTsTrigger<R, DBX, Context = undefined> = {
   commands: Partial<Record<"insert" | "update" | "delete", 1>>;
-  /** Skip only this hook when it is already in the hook ancestry. Defaults to false. */
+  /** Prevents this hook from triggering itself through nested writes. Defaults to `false`. */
   preventRecursion?: boolean;
-  /** On updates, runs only for rows with actual changes to a listed column. */
+  /**
+   * Columns to compare on updates. Only rows with a change in at least one listed column qualify.
+   */
   changedFields?: string[];
   validate: (
     params: ValidateRowsArgsCommon<R, DBX> &
@@ -183,11 +186,17 @@ export type AfterAllTsTrigger<R, DBX, Context = undefined> = {
   ) => Promise<void>;
 };
 
+/**
+ * Runs once per affected batch after the outer transaction commits. Errors are logged and
+ * cannot roll back the write.
+ */
 export type AfterCommitTsTrigger<R, DBO, Context = undefined, ClientSchema = void> = {
   commands: Partial<Record<"insert" | "update" | "delete", 1>>;
-  /** Skip only this hook when it is already in the hook ancestry. Defaults to false. */
+  /** Prevents this hook from triggering itself through nested writes. Defaults to `false`. */
   preventRecursion?: boolean;
-  /** On updates, runs only for rows with actual changes to a listed column. */
+  /**
+   * Columns to compare on updates. Only rows with a change in at least one listed column qualify.
+   */
   changedFields?: (keyof R)[];
   run: (params: {
     /** Committed rows, or the deleted rows' pre-delete state. */
@@ -216,34 +225,27 @@ export type PostValidateRow<R extends AnyObject = AnyObject, S = void> = (
 export type PostValidateRowBasic = (args: ValidateRowArgs) => void | Promise<void>;
 export type ValidateRowBasic = (args: ValidateRowArgs) => AnyObject | Promise<AnyObject>;
 
+/** Read permissions, filters and limits for one table or view. */
 export type SelectRule<Cols extends AnyObject = AnyObject, S extends DBSchema | void = void> = {
-  /**
-   * Fields allowed to be selected.
-   * Tip: Use false to exclude field
-   */
+  /** Columns the client can read. Use an exclusion map to hide specific columns. */
   fields: FieldFilter<Cols>;
 
-  /**
-   * Fields allowed to sorted
-   * Defaults to the "fields". Use empty array/object to disallow sorting
-   */
+  /** Columns the client can sort by. Defaults to `fields`. Use `[]` to disable sorting. */
   orderByFields?: FieldFilter<Cols>;
 
-  /** Maximum rows allowed per select query. Must be a positive integer. Null or omitted means no published cap. */
+  /** Maximum rows per select. Use a positive integer. Omit or pass `null` for no published cap. */
   maxLimit?: number | null;
 
-  /**
-   * Filter added to every query (e.g. user_id) to restrict access
-   */
+  /** Filter applied to every read in addition to the client's filter. */
   forcedFilter?: FullFilter<Cols, S>;
 
-  /**
-   * Fields user can filter by. If undefined will use the fields (allowed to be selected)
-   * */
+  /** Columns the client can filter by. Defaults to `fields`. */
   filterFields?: FieldFilter<Cols>;
 
+  /** Minimum interval between subscription updates in milliseconds. Defaults to 0. */
   subscribeThrottle?: number;
 
+  /** Disables individual real-time methods otherwise available through the select rule. */
   disableMethods?: Partial<Record<"sync" | "subscribe", 1>>;
 };
 
@@ -251,35 +253,27 @@ export type CommonInsertUpdateRule<
   Cols extends AnyObject = AnyObject,
   S extends DBSchema | void = void,
 > = {
-  /**
-   * Filter that the new records must match or the update/insert will fail
-   * Similar to a policy WITH CHECK clause
-   */
+  /** Condition each resulting row must satisfy. A failed check rolls back the write. */
   checkFilter?: SelectRule<Cols, S>["forcedFilter"];
 
-  /**
-   * Data to include and overwrite on each update/insert
-   * These fields cannot be updated by the user
-   */
+  /** Values supplied by the server on every write. The client cannot override these fields. */
   forcedData?: Partial<Cols>;
 };
 
+/** Controls client inserts, including nested writes and validation. */
 export type InsertRule<
   Cols extends AnyObject = AnyObject,
   S extends DBSchema | void = void,
 > = CommonInsertUpdateRule<Cols, S> & {
-  /**
-   * Fields allowed to be inserted.   Tip: Use false to exclude field
-   */
+  /** Columns the client may supply when inserting rows. */
   fields: SelectRule<Cols>["fields"];
 
-  /**
-   * Fields user can view after inserting
-   */
+  /** Columns an insert may return. Defaults to select fields, falling back to insert fields. */
   returningFields?: SelectRule<Cols>["fields"];
 
   /**
-   * Validation logic to check/update data for each request. Happens before publish rule checks (for fields, forcedData/forcedFilter)
+   * Checks or transforms each insert row after `beforeEach` and before field validation.
+   * Return the row to insert.
    */
   preValidate?: S extends DBSchema ? ValidateRow<Cols, S> : ValidateRowBasic;
 
@@ -290,52 +284,49 @@ export type InsertRule<
   postValidate?: S extends DBSchema ? PostValidateRow<Required<Cols>, S> : PostValidateRowBasic;
 
   /**
-   * If defined then only nested inserts from these tables are allowed
-   * Direct inserts will fail
+   * Parent tables and columns that may insert into this table through a nested write.
+   * Setting this option blocks direct inserts.
    */
   allowedNestedInserts?: {
     table: string;
     column: string;
   }[];
 
+  /**
+   * Related rows required with each parent. `ftable` names the related table and the input key.
+   * Supply at least one row per parent, subject to `minRows` and `maxRows`.
+   */
   requiredNestedInserts?: RequiredNestedInsert[];
 };
 
+/** Controls which rows clients can update and what they may change. */
 export type UpdateRule<
   Cols extends AnyObject = AnyObject,
   S extends DBSchema | void = void,
 > = CommonInsertUpdateRule<Cols, S> & {
-  /**
-   * Fields allowed to be updated.   Tip: Use false/0 to exclude field
-   */
+  /** Columns the client may update when no `dynamicFields` rule matches. */
   fields: SelectRule<Cols>["fields"];
 
   /**
-   * Row level FGAC
-   * Used when the editable fields change based on the updated row
-   * If specified then the fields from the first matching filter table.count({ ...filter, ...updateFilter }) > 0 will be used
-   * If none matching then the "fields" will be used
-   * Specify in decreasing order of specificity otherwise a more general filter will match first
+   * Overrides the writable columns for rows matching a filter. Filters must be disjoint.
+   * An update targeting multiple rules fails. With no match, `fields` applies.
+   * `ON CONFLICT DO UPDATE` is unavailable with these rules.
    */
   dynamicFields?: {
     filter: FullFilter<Cols, S>;
     fields: SelectRule<Cols>["fields"];
   }[];
 
-  /**
-   * Filter added to every query (e.g. user_id) to restrict access
-   * This filter cannot be updated
-   */
+  /** Restricts which existing rows the client may update. Use `checkFilter` for the new values. */
   forcedFilter?: SelectRule<Cols, S>["forcedFilter"];
 
   /**
-   * Fields user can use to find the updates
+   * Columns the client may use to target an update. Defaults to the select rule's filter fields,
+   * or none without a read rule.
    */
   filterFields?: SelectRule<Cols>["fields"];
 
-  /**
-   * Fields user can view after updating
-   */
+  /** Columns an update may return. Defaults to select fields, falling back to update fields. */
   returningFields?: SelectRule<Cols>["fields"];
 
   /**
@@ -344,40 +335,33 @@ export type UpdateRule<
    */
   postValidate?: S extends DBSchema ? PostValidateRow<Required<Cols>, S> : PostValidateRowBasic;
 
+  /** Disables batch updates while retaining individual updates. */
   disableMethods?: Partial<Record<"updateBatch", 1>>;
 };
 
+/** Controls which rows clients can delete and what they may read back. */
 export type DeleteRule<Cols extends AnyObject = AnyObject, S extends DBSchema | void = void> = {
-  /**
-   * Filter added to every query (e.g. user_id) to restrict access
-   */
+  /** Restricts which rows the client may delete, in addition to the client's filter. */
   forcedFilter?: SelectRule<Cols, S>["forcedFilter"];
 
-  /**
-   * Fields user can filter by
-   */
+  /** Columns the client may use to target a delete. */
   filterFields: FieldFilter<Cols>;
 
   /**
-   * Fields user can view after deleting
+   * Columns a delete may return. Defaults to select fields, falling back to delete filter fields.
    */
   returningFields?: SelectRule<Cols>["filterFields"];
 
-  /**
-   * Validation logic to check/update data for each request
-   */
+  /** Checks the prepared delete filter before execution. Throw to reject the delete. */
   validate?(filter: FullFilter<Cols, S>): Awaitable<void>;
 };
 
+/** Row identity, change tracking and batch settings for synchronization. */
 export type SyncConfig<Cols extends AnyObject = AnyObject> = {
-  /**
-   * Primary keys used in updating data
-   */
+  /** Columns that uniquely identify each row during synchronization. */
   id_fields: (keyof Cols)[];
 
-  /**
-   * Numerical incrementing fieldname (last updated timestamp) used to sync items
-   */
+  /** Numeric column that increases on each change, such as a last-modified timestamp. */
   synced_field: keyof Cols;
 
   /**
@@ -385,14 +369,10 @@ export type SyncConfig<Cols extends AnyObject = AnyObject> = {
    */
   // allow_delete?: boolean;
 
-  /**
-   * Throttle replication transmission in milliseconds. Defaults to 100
-   */
+  /** Minimum interval between synchronization batches in milliseconds. Defaults to 100. */
   throttle?: number;
 
-  /**
-   * Number of rows to send per trip. Defaults to 50
-   */
+  /** Rows sent per synchronization batch. Defaults to 50. */
   batch_size?: number;
 };
 
@@ -464,17 +444,18 @@ export const parsePublishTableRule = <R extends ParsedPublishTable>(tableRules: 
   return parsedTableRules;
 };
 
+/** Client permissions for a single table or view, grouped by operation. */
 export type PublishTableRule<
   Col extends AnyObject = AnyObject,
   S extends DBSchema | void = void,
 > = {
   /**
-   * Arrays grant the union of fields from matching forcedFilters, masking other fields
-   * with NULL and hiding rows matching no rule. [] denies reads. Limits use the minimum,
-   * throttles the maximum, and any disableMethods restriction applies to the whole query.
-   * Filtering/sorting uses masked selectable fields. Sync is disabled. Mutation
-   * returningFields and update.filterFields default to the intersection of each rule's
-   * fields and filterFields, respectively.
+   * Read permissions for this table. Multiple rules grant the union of fields from matching
+   * `forcedFilter` conditions. Other fields appear as `NULL`. Rows matching no rule are hidden.
+   * An empty array denies reads. Arrays disable sync and use masked fields for filtering and
+   * sorting. The lowest limit, highest throttle and all method restrictions apply.
+   * Mutation `returningFields` and update `filterFields` default to the fields and filter fields
+   * shared by all rules, respectively.
    */
   select?: SelectRule<Col, S> | SelectRule<Col, S>[] | PublishAllOrNothing;
   insert?: InsertRule<Col, S> | PublishAllOrNothing;
@@ -512,8 +493,14 @@ export type DbTableInfo = {
   info: TableOrViewInfo;
   columns: TableSchemaColumn[];
 };
+/** Additional restrictions on the caller's published permissions for a set of client handlers. */
 export type PermissionScope = {
+  /** Permits published raw SQL and skips the scope's table restrictions. */
   allowSql?: boolean;
+  /**
+   * Allowed tables and commands. Use `true` to keep the published rule or narrow its fields
+   * and filters. Applies when `allowSql` is disabled.
+   */
   tables?: Record<
     string,
     Partial<{
@@ -541,10 +528,13 @@ export type PermissionScope = {
           };
     }>
   >;
+  /** Published functions the scoped handlers may call, keyed by function name. */
   methods?: Record<string, boolean>;
 };
+/** Caller, request metadata and server database access available when resolving publish rules. */
 export type PublishParams<S = void, SUser extends SessionUser = SessionUser> = {
   sid: string | undefined;
+  /** Unrestricted server table handlers used to resolve permissions. */
   dbo: DBHandlerServer<S>;
   db: DB;
   sql: SQLHandler;
@@ -552,37 +542,44 @@ export type PublishParams<S = void, SUser extends SessionUser = SessionUser> = {
   clientReq: AuthClientRequest;
   clientInfo: LoginClientInfo;
   tables: TableSchema[];
+  /** Creates handlers that enforce the caller's published permissions. */
   getClientDBHandlers: (
-    /**
-     * Used to filter permissions
-     */
+    /** Additional access restrictions. Pass `undefined` for the caller's full published access. */
     scope: PermissionScope | undefined,
   ) => Promise<ClientHandlers<S>>;
 };
 export type RequestParams = { dbo?: DBHandlerServerInternal; socket?: any };
 export type PublishAllOrNothing = boolean | "*" | null;
+/** Permissions keyed by table or view name. `true` or `"*"` enables all available operations. */
 export type PublishObject = Record<string, PublishTableRule | PublishAllOrNothing>;
 export type ParsedPublishTables = {
   [table_name: string]: ParsedPublishTable;
 };
 
 type PublishAllOrNothingRoot = Exclude<PublishAllOrNothing, boolean>;
+/** Applies the selected operations to all tables. Only `select` applies to views in this form. */
 export type PublishAllTables = [
   "*",
   Partial<{ select: boolean; update: boolean; insert: boolean; delete: boolean }>,
 ];
+/** Resolved access rules. `"*"` publishes all available operations and `null` grants none. */
 export type PublishedResult<Schema = void> =
   PublishAllOrNothingRoot | PublishAllTables | PublishFullyTyped<Schema>;
 
+/** Static publish rules for a set of user types, with a generated client schema. */
 export type PublishProfile<Schema = void> = {
-  /** Exported schema type name; defaults to Publish1Schema, Publish2Schema, etc. */
+  /**
+   * Type name for the generated client schema. Defaults to `Publish1Schema`, `Publish2Schema`, etc.
+   */
   name?: string;
+  /** User types matched against `user.type`. Each type may belong to only one profile. */
   userTypes: readonly string[] | string[];
   publish: PublishedResult<Schema>;
 };
 
 /**
- * Used in PublishProfile to provide user data
+ * Placeholder for a user property in publish rules. Prostgles substitutes its value per request
+ * and rejects a missing property.
  */
 export type PublishContextValue<C extends { user: AnyObject } = { user: AnyObject }> = {
   $prostglesContext: {
@@ -593,6 +590,10 @@ export type PublishContextValue<C extends { user: AnyObject } = { user: AnyObjec
   }[keyof C];
 };
 
+/**
+ * Controls client access to tables and views. Supply static rules, profiles selected by user
+ * type, or a callback that resolves permissions for each request.
+ */
 export type Publish<Schema = void, SUser extends SessionUser = SessionUser> =
   | PublishedResult<Schema>
   | PublishProfile<Schema>[]

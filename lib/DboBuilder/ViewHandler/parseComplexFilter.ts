@@ -4,6 +4,7 @@ import { FILTER_OPERANDS, FILTER_OPERAND_TO_SQL_OPERAND } from "../../Filtering/
 import { FUNCTIONS } from "../QueryBuilder/Functions/Functions";
 import { parseFunctionObject } from "../QueryBuilder/QueryBuilder";
 import type { TableSchemaColumn } from "../DboBuilderTypes";
+import { QueryAccessError } from "../QueryAccessError";
 import { asValue } from "../../PubSubManager/PubSubManagerUtils";
 import { parseFunction } from "../QueryBuilder/Functions/parseFunction";
 import { asNameAlias } from "../../utils/asNameAlias";
@@ -12,10 +13,10 @@ import { getInFilterCondition } from "../../Filtering/getInFilterCondition";
 
 const allowedComparators = FILTER_OPERANDS; //[">", "<", "=", "<=", ">=", "<>", "!="]
 type Args = {
-  filter: AnyObject;
+  filter: Record<string, unknown>;
   complexFilterKey: string;
   tableAliasRaw: string | undefined;
-  allowed_colnames: string[];
+  allowedColumNames: string[];
   columns: TableSchemaColumn[];
 };
 
@@ -32,7 +33,7 @@ export const parseComplexFilter = ({
   filter,
   complexFilterKey,
   tableAliasRaw,
-  allowed_colnames,
+  allowedColumNames,
   columns,
 }: Args) => {
   const columnsUsed: string[] = [];
@@ -41,16 +42,20 @@ export const parseComplexFilter = ({
    * { $funcName: [arg1, arg2] }
    * { $column: "column_name" }
    */
-  const getFuncQuery = (funcData: AnyObject) => {
+  const getFuncQuery = (funcData: Record<string, unknown>) => {
     if (isObject(funcData) && "$column" in funcData) {
       const column = funcData["$column"];
       if (typeof column !== "string") {
         throw `expecting: \n  { $column: "column_name" } received:\n ${JSON.stringify(funcData)}`;
       }
-      if (!allowed_colnames.includes(column)) {
-        throw `Disallowed or Invalid column ${column}. Allowed columns: ${allowed_colnames}`;
-      }
       const schemaColumn = columns.find(({ name }) => name === column);
+      if (!allowedColumNames.includes(column)) {
+        const message = `Disallowed or Invalid column ${column}. Allowed columns: ${allowedColumNames}`;
+        if (schemaColumn) {
+          throw new QueryAccessError(message);
+        }
+        throw message;
+      }
       if (!schemaColumn) {
         throw new Error(`Missing schema metadata for filter column "${column}"`);
       }
@@ -66,15 +71,16 @@ export const parseComplexFilter = ({
       func: funcName,
       args,
       functions: FUNCTIONS,
-      allowedFields: allowed_colnames,
+      allowedFields: allowedColumNames,
+      columns,
     });
     const fields = funcDef.getFields(args);
-    columnsUsed.push(...(fields === "*" ? allowed_colnames : fields));
+    columnsUsed.push(...(fields === "*" ? allowedColumNames : fields));
     const query = funcDef.getQuery({
       args,
       tableAliasRaw,
       allColumns: columns,
-      allowedFields: allowed_colnames,
+      allowedFields: allowedColumNames,
     });
     return { query, columnType: funcDef.returnType };
   };

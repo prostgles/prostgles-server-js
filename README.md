@@ -17,18 +17,20 @@ Isomorphic PostgreSQL client for [node](http://nodejs.org)
 ## Installation
 
 ```bash
-$ npm install prostgles-server
+npm install prostgles-server
 ```
 
 ## Quick start
 
 ```typescript
 import prostgles from "prostgles-server";
+/* Generated after any schema changes */
+import type { DBGeneratedSchema } from "./DBGeneratedSchema";
 
-prostgles({
+prostgles<DBGeneratedSchema>({
   dbConnection: {
     host: "localhost",
-    port: "5432",
+    port: 5432,
     user: process.env.PG_USER,
     password: process.env.PG_PASS,
   },
@@ -36,79 +38,90 @@ prostgles({
   onReady: async ({ dbo }) => {
     const posts = await dbo.posts.find(
       { title: { $ilike: "%car%" } },
-      {
-        orderBy: { created: -1 },
-        limit: 10,
-      },
+      { orderBy: { created: -1 }, limit: 10 },
     );
+    console.log(posts);
   },
 });
 ```
 
-## Server-Client usage
+## Connecting a browser client
 
-server.js
+### Server
 
-```js
-const express = require("express");
+Install the additional dependencies in your server project and compile `server.ts` to CommonJS.
+
+```bash
+npm install express socket.io
+npm install -D @types/express
+```
+
+`server.ts`
+
+```typescript
+import express from "express";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import prostgles from "prostgles-server";
+import { Server } from "socket.io";
+
 const app = express();
-const path = require("path");
-var http = require("http").createServer(app);
-var io = require("socket.io")(http);
-http.listen(3000);
-
-let prostgles = require("prostgles-server");
+const httpServer = createServer(app);
+const io = new Server(httpServer, { path: "/ws-api" });
+app.use(express.static(join(__dirname, "public")));
 
 prostgles({
   dbConnection: {
     host: "localhost",
-    port: "5432",
-    user: process.env.PRGL_USER,
-    password: process.env.PRGL_PWD,
+    port: 5432,
+    user: process.env.PG_USER,
+    password: process.env.PG_PASS,
   },
   io,
-  publish: "*", // Unrestricted INSERT/SELECT/UPDATE/DELETE access to the tables in the database
-  onReady: async ({ dbo }) => {},
+  /* All clients can read every table and view. */
+  publish: ["*", { select: true }],
+  onReady: () => {
+    if (!httpServer.listening) {
+      httpServer.listen(3000);
+    }
+  },
 });
 ```
 
-react.tsx
+### Browser
 
-```jsx
-const App = () => {
-  const { isLoading, dbo } = useProstglesClient();
-  if (isLoading) return null;
-  return <>Database tables: {Object.keys(dbo)}</>;
+Install the client dependencies in your browser project.
+
+```bash
+npm install prostgles-client socket.io-client
+```
+
+Bundle either example for the browser. Place the built site in `public` next to the compiled `server.js`.
+
+`App.tsx` (React)
+
+```tsx
+import { useProstglesClient } from "prostgles-client";
+
+export const App = () => {
+  const client = useProstglesClient();
+  if (client.isLoading) {
+    return null;
+  }
+  if (client.hasError) {
+    return <>{String(client.error)}</>;
+  }
+  return <>Database tables: {Object.keys(client.db).join(", ")}</>;
 };
 ```
 
-./public/index.html
+`index.ts` (plain TypeScript)
 
-```html
-<!DOCTYPE html>
-<html>
-  <head>
-    <title>Prostgles</title>
+```typescript
+import prostgles from "prostgles-client";
 
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <script
-      src="https://unpkg.com/socket.io-client@latest/dist/socket.io.min.js"
-      type="text/javascript"
-    ></script>
-    <script
-      src="https://unpkg.com/prostgles-client@latest/dist/index.js"
-      type="text/javascript"
-    ></script>
-  </head>
-  <body>
-    <script>
-      prostgles({
-        socket: io(),
-        onReady: async ({ dbo, dbsMethods, schemaTables, auth }) => {},
-      });
-    </script>
-  </body>
-</html>
+const { db } = await prostgles({});
+document.body.append(Object.keys(db).join(", "));
 ```
 
 ## Application context

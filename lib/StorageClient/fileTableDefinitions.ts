@@ -12,7 +12,9 @@ export {
   type FileVersionTableRow,
 } from "prostgles-types";
 
+/** Metadata written to the file table after uploading content to storage. */
 export type FileTableInsertRow = SharedFileTableInsertRow<Buffer>;
+/** Stored file metadata. `data` holds a placeholder buffer. Use `url` to download the bytes. */
 export type FileTableRow = SharedFileTableRow<Buffer>;
 
 export const FILE_LOOKUP_FIELDS = {

@@ -18,6 +18,7 @@ export type Param3 = {
   abortSignalId?: string;
 };
 
+/** Options for server-side `find` and `findOne` queries, including row locking. */
 export type ServerSelectParams<
   T extends AnyObject | void = void,
   S extends DBSchema | void = void,

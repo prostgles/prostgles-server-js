@@ -1,15 +1,17 @@
 import type { FieldFilter } from "prostgles-types";
 import { getKeys, includes, isObject } from "prostgles-types";
+import { QueryAccessError } from "../QueryAccessError";
 
 /**
  * Filter string array
  * @param {FieldFilter} fieldParams - { col1: 0, col2: 0 } | { col1: true, col2: true } | "*" | ["key1", "key2"] | []
- * @param {boolean} allow_empty - allow empty select. defaults to true
+ * @param {boolean} allowEmpty - allow empty select. defaults to true
  */
 export const parseFieldFilter = <AllowedKeys extends string[]>(
   fieldParams: FieldFilter<Record<AllowedKeys[number] | string, 1>> = "*",
-  allow_empty = true,
-  all_cols: AllowedKeys,
+  allowEmpty = true,
+  allowedColumns: AllowedKeys,
+  knownColumns?: ReadonlySet<string>,
 ): AllowedKeys | [""] => {
   let colNames: string[] = [];
   const initialParams = JSON.stringify(fieldParams);
@@ -35,13 +37,13 @@ export const parseFieldFilter = <AllowedKeys extends string[]>(
         ["*"] 
       */
       if (fieldParams[0] === "*") {
-        return all_cols.slice(0) as typeof all_cols;
+        return allowedColumns.slice(0) as typeof allowedColumns;
 
         /* 
           [""] 
         */
       } else if (fieldParams[0] === "") {
-        if (allow_empty) {
+        if (allowEmpty) {
           return [""];
         } else {
           throw "Empty value not allowed";
@@ -54,12 +56,12 @@ export const parseFieldFilter = <AllowedKeys extends string[]>(
       }
 
       /*
-          { field1: true, field2: true } = only field1 and field2
-          { field1: false, field2: false } = all fields except field1 and field2
+        { field1: true, field2: true } = only field1 and field2
+        { field1: false, field2: false } = all fields except field1 and field2
       */
     } else if (isObject(fieldParams)) {
       if (!getKeys(fieldParams as Record<string, any>).length) {
-        return [] as unknown as typeof all_cols;
+        return [] as unknown as typeof allowedColumns;
       }
 
       const keys = getKeys(
@@ -68,7 +70,7 @@ export const parseFieldFilter = <AllowedKeys extends string[]>(
         },
       ) as AllowedKeys;
       if (keys[0] === "") {
-        if (allow_empty) {
+        if (allowEmpty) {
           return [""];
         } else {
           throw "Empty value not allowed";
@@ -93,7 +95,7 @@ export const parseFieldFilter = <AllowedKeys extends string[]>(
         disallowed = keys.filter((key) => !(fieldParams as any)[key]);
 
       if (disallowed.length) {
-        return all_cols.filter((col) => !disallowed.includes(col)) as typeof all_cols;
+        return allowedColumns.filter((col) => !disallowed.includes(col)) as typeof allowedColumns;
       } else {
         return [...allowed] as AllowedKeys | [""];
       }
@@ -109,9 +111,13 @@ export const parseFieldFilter = <AllowedKeys extends string[]>(
   return colNames as AllowedKeys | [""];
 
   function validate(cols: string[]) {
-    const bad_keys = cols.filter((col) => !all_cols.includes(col));
-    if (bad_keys.length) {
-      throw "\nUnrecognised or illegal fields: " + bad_keys.join(", ");
+    const invalidColumns = cols.filter((col) => !allowedColumns.includes(col));
+    if (invalidColumns.length) {
+      const message = "\nUnrecognised or illegal fields: " + invalidColumns.join(", ");
+      if (knownColumns && invalidColumns.every((column) => knownColumns.has(column))) {
+        throw new QueryAccessError(message);
+      }
+      throw message;
     }
   }
 };

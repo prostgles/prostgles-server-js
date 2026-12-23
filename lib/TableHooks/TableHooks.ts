@@ -11,6 +11,7 @@ import type {
   TransactionCallbacks,
 } from "../PublishParser/PublishParser";
 
+/** Server-side mutation hooks keyed by table name. */
 export type TableHooks<S = void, Context = undefined> =
   S extends DBSchema ?
     Partial<{
@@ -24,6 +25,10 @@ export type TableHooks<S = void, Context = undefined> =
     }>
   : Record<string, TableHooksDefinition<AnyObject, DbTxTableHandlers, Context>>;
 
+/**
+ * Callbacks for one table's writes. Choose a stage based on whether you need to change the
+ * input, validate affected rows or act after commit.
+ */
 export type TableHooksDefinition<
   RowDataType = AnyObject,
   DBX = DbTxTableHandlers,
@@ -32,49 +37,44 @@ export type TableHooksDefinition<
   ClientSchema = void,
 > = {
   /**
-   * Runs sequentially before data validation and mutation SQL for each insert row,
-   * or once per update request, including requests with no matching rows.
-   * Upserts run applicable hooks with command `insertOnConflictDoUpdate` and no filter.
-   * Upserts reject before mutation if an applicable hook targets only insert or only update.
-   * Hooks targeting both commands run once, before the outcome is known.
-   * The update filter includes the publish forcedFilter.
-   * Also runs when generating SQL statements (including updateBatch).
-   * File inserts/updates reject SQL-only requests; file updates lock matching rows before hooks.
-   * May replace the pending data and pass `hookContext` to the next hook.
-   * Data is the raw input, including nested inserts and values awaiting PostgreSQL casts.
-   * Register `onCommit`/`onRollback` before starting external work so cleanup also runs if the
-   * hook throws. These callbacks are awaited after the outer transaction finishes and receive
-   * the non-transactional `db` and `dbo` objects.
+   * Validates or replaces input before SQL runs. Hooks run in order for each inserted row or
+   * once per update request, even when no row matches. Pass `hookContext` to the next hook.
+   * Input includes nested inserts and values awaiting PostgreSQL casts. Update filters include
+   * `forcedFilter`.
+   *
+   * Upserts use `insertOnConflictDoUpdate` without a filter. Applicable hooks must handle
+   * both insert and update and run once before the outcome is known.
+   * Hooks also run when generating SQL, including `updateBatch`. File writes reject SQL-only
+   * requests and file updates lock matching rows before hooks run.
+   *
+   * Register `onCommit` or `onRollback` before external work so cleanup runs even if the hook
+   * throws. Both callbacks receive non-transactional `db` and `dbo` after the outer transaction.
    */
   beforeEach?: BeforeEachTsTrigger<InputDataType, DBX, Context>[];
 
   /**
-   * Runs once per affected row after SQL, inside the same transaction.
-   * After hooks require database trigger privileges on an ordinary or partitioned table.
-   * Update `changedFields` requires an ordinary table; values are compared in PostgreSQL.
-   * `row` is the inserted/updated row or the deleted row's pre-delete state. Throwing rolls back.
-   * `data` is the input for the operation, including the whole array for bulk inserts.
-   * Use `onCommit` for side effects that must only run after the transaction commits.
-   * Its callback receives the non-transactional `db` and `dbo` objects.
+   * Checks each affected row after SQL in the same transaction. Throw to roll back.
+   * `row` is the inserted or updated row, or the row before deletion. `data` is the entire
+   * operation's input, including all rows in a bulk insert.
+   *
+   * After hooks require trigger privileges on an ordinary or partitioned table. Tracking
+   * actual updates with `changedFields` requires an ordinary table. Use `onCommit` for work
+   * that needs non-transactional `db` and `dbo` after commit.
    */
   afterEach?: AfterEachTsTrigger<RowDataType, DBX, Context, InputDataType>[];
 
   /**
-   * Runs once after all applicable `afterEach` hooks, inside the same transaction.
-   * Receives all affected `rows`; throwing rolls back the operation.
-   * Mixed upserts run once per actual command. `data` contains the whole operation's input;
-   * use `rows` for the affected records in this batch.
-   * Use `onCommit` for side effects that must only run after the transaction commits.
-   * Its callback receives the non-transactional `db` and `dbo` objects.
-   * Nested writes retrigger hooks unless the individual hook sets `preventRecursion: true`.
+   * Checks affected `rows` after all `afterEach` hooks in the same transaction. Throw to roll back.
+   * Mixed upserts run once per actual command. `data` contains the entire operation's input.
+   * Nested writes run hooks again unless the hook sets `preventRecursion: true`.
+   * Use `onCommit` for work that needs non-transactional `db` and `dbo` after commit.
    */
   afterAll?: AfterAllTsTrigger<RowDataType, DBX, Context>[];
 
   /**
-   * Runs once after the outer transaction commits successfully with at least one affected row.
-   * Receives committed rows and non-transactional handlers; it cannot roll back the mutation.
-   * It is awaited before the mutation promise resolves. Errors are logged and do not change the
-   * mutation result.
+   * Runs after the outer transaction commits with at least one affected row. Receives the
+   * committed rows and non-transactional handlers. The mutation waits for this hook to finish.
+   * Errors are logged and cannot change the result.
    */
   afterCommit?: AfterCommitTsTrigger<RowDataType, DBX, Context, ClientSchema>[];
 
@@ -89,9 +89,12 @@ export type TableHooksDefinition<
       context: Context;
       dbx: DBX;
       tx: pgPromise.ITask<{}>;
+      /** Prepared SQL `RETURNING` clause for the replacement operation. */
       returningQuery: string;
+      /** Whether the caller expects a single row or `undefined`. */
       isOneOrNone: boolean;
       queryType: "any" | "none";
+      /** Prepared SQL `WHERE` clause and the equivalent filter object. */
       filterOpts: {
         where: string;
         filter: AnyObject;

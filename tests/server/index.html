@@ -3,14 +3,8 @@
   <head>
     <title>Prostgles</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <!-- <script src="https://unpkg.com/socket.io-client@2.3.1/dist/socket.io.slim.js" type="text/javascript"></script> -->
-
     <script
-      src="https://unpkg.com/socket.io-client@3.0.3/dist/socket.io.min.js"
-      type="text/javascript"
-    ></script>
-    <script
-      src="https://unpkg.com/prostgles-client@latest/dist/index.js"
+      src="https://unpkg.com/prostgles-client@latest/dist/index.umd.js"
       type="text/javascript"
     ></script>
   </head>
@@ -19,12 +13,13 @@
       console.time("test");
 
       prostgles({
-        socket: io({ path: "/teztz/s" }), // or simply io()
+        socketOptions: { path: "/teztz/s" },
         onReconnect: (socket) => {
           console.log(1111);
           // window.location.reload();
         },
-        onReady: async (db, methods) => {
+      }).then(
+        async ({ db }) => {
           window.db = db;
           window.dbo = db;
 
@@ -89,7 +84,7 @@
           // console.log(await db.items.findOne())
           // console.log(await db.items.getColumns())
         },
-      });
+      );
     </script>
   </body>
 </html>

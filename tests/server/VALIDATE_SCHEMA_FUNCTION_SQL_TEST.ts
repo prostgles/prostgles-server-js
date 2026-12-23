@@ -4,6 +4,27 @@ export const VALIDATE_SCHEMA_FUNCTION_SQL_TEST = `
 
 /* TESTS */
 
+/* Failed oneOf branches keep the path and reason without embedding the payload. */
+DO $tests$
+DECLARE
+  error_hint text;
+BEGIN
+  BEGIN
+    PERFORM ${VALIDATE_SCHEMA_FUNC_NAME}(
+      '{"type":{"payload":{"oneOf":["number","boolean"]}}}',
+      jsonb_build_object('payload', repeat('private', 1000))
+    );
+    RAISE EXCEPTION 'Expected invalid payload to fail validation';
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS error_hint = pg_exception_hint;
+    IF error_hint IS DISTINCT FROM 'Path: payload' OR SQLERRM NOT LIKE '%Data type not matching%'
+      OR SQLERRM LIKE '%private%' THEN
+      RAISE;
+    END IF;
+  END;
+END;
+$tests$;
+
 /* Unknown and any accept null, including record values and array elements. */
 SELECT ${VALIDATE_SCHEMA_FUNC_NAME}('{ "type": "unknown" }', 'null'::JSONB);
 SELECT ${VALIDATE_SCHEMA_FUNC_NAME}('{ "type": "any" }', 'null'::JSONB);

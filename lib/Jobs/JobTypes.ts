@@ -28,6 +28,7 @@ import type {
 import type { DbTxTableHandlers } from "../DboBuilder/DboBuilderTypes";
 import type { JSONBColumnDef } from "../TableConfig/TableConfigTypes";
 
+/** Named inputs for a job. Each parameter must be optional or provide a default. */
 export type ParamsSchema = Record<
   string,
   JSONBColumnDef & ({ optional: true } | { default: unknown })
@@ -36,42 +37,56 @@ export type JobParamSchema<P extends JSONBColumnDef> =
   P extends { jsonbSchema: infer Field extends JSONB.JSONBSchema } ? Field
   : { type: NonNullable<P["jsonbSchemaType"]> };
 type ParamType<P extends JSONBColumnDef> = JSONB.GetSchemaType<JobParamSchema<P>>;
+/** Validated inputs passed to the job handler. Keys with defaults are always present. */
 export type ParamsOutput<P extends ParamsSchema> = {
   -readonly [K in keyof P as P[K] extends { default: unknown } ? K : never]: ParamType<P[K]>;
 } & {
   -readonly [K in keyof P as P[K] extends { default: unknown } ? never : K]?: ParamType<P[K]>;
 };
 
+/** Starts a job for a specific table row. The table must have a primary key. */
 export type RowTrigger<S, T extends JobTableName<S>> = {
   type: "row";
   table: T;
   /** Row mutations that start this job. Use an empty array to disable mutation triggers. */
   on: ("insert" | "update")[];
-  /** When any listed row job on this table succeeds, durably request a start for its primary key.
-   * The child inherits the parent's execution user as its caller, just like jobs.start().
-   * Each worker checks `when` against the current row when it attempts the start.
-   * Writing the child's jobIdColumn runs table hooks and skips automatic job triggers.
-   * Enqueue errors are recorded on the child when possible. Siblings proceed independently.
+  /**
+   * Jobs on this table whose success queues a start for the same row. Cycles are rejected.
+   * The child inherits the parent's execution user and checks `when` against the current row.
+   * Writing `jobIdColumn` runs table hooks but skips automatic job triggers. Enqueue errors
+   * are recorded on the child when possible. Siblings proceed independently.
    * Manual starts do not require a previous run of a listed job.
    */
   afterJobs?: readonly string[];
-  /** On updates, at least one of these columns must actually change. */
+  /** Columns to watch on updates. At least one listed value must change. */
   columns?: (keyof JobRow<S, T> & string)[];
-  /** Existing column receiving the job ID atomically, including reruns, through normal table hooks. */
-  jobIdColumn?: keyof JobRow<S, T> & string;
   /**
-   * A filter that determines when the trigger should fire. If omitted, the trigger fires for all rows.
+   * Column that stores the latest job ID, including reruns. It must already exist and be
+   * outside the primary key. The write runs table hooks in the enqueue transaction.
    */
+  jobIdColumn?: keyof JobRow<S, T> & string;
+  /** Filter the current row must match to start the job. Omit to accept any row. */
   when?: FullFilter<JobRow<S, T>, S extends DBSchema ? S : void>;
 };
-/** Missed occurrences while all workers are stopped are not replayed. */
-export type ScheduleTrigger = { type: "schedule"; cron: string; timezone?: string };
+/** Starts jobs on a schedule. Workers skip occurrences missed while all were offline. */
+export type ScheduleTrigger = {
+  type: "schedule";
+  /** Five-field cron expression with optional leading seconds. */
+  cron: string;
+  /** IANA time zone used to evaluate the schedule. Defaults to UTC. */
+  timezone?: string;
+};
+/** Starts a job only when explicitly requested through the jobs API. */
 export type ManualTrigger = { type: "manual" };
 export const jobRetentionStatuses = [
   "succeeded",
   "failed",
   "cancelled",
 ] as const satisfies readonly JobStatus[];
+/**
+ * Limits how many completed runs to keep and for how long, by status. A string sets `maxAge`.
+ * Cleanup removes runs that exceed either limit. Omitted statuses and `"forever"` keep all runs.
+ */
 export type JobRetention =
   | "forever"
   | Partial<
@@ -79,46 +94,63 @@ export type JobRetention =
         (typeof jobRetentionStatuses)[number],
         | string
         | AtLeastOne<{
-            /** Positive milliseconds or a PostgreSQL interval, measured from finished_at. */
+            /**
+             * Retention period after `finished_at` in milliseconds or as a PostgreSQL interval.
+             * The duration must be positive.
+             */
             maxAge: number | string;
             /** Keep the newest runs of this status. Zero removes all eligible runs. */
             maxCount: number;
           }>
       >
     >;
+/** Data and controls available to the handler for one job attempt. */
 export type JobContext<
   S,
   T extends JobTableName<S> | undefined,
   P extends ParamsSchema,
   Context = undefined,
 > = {
-  /** Re-fetched at the start of each attempt. Undefined for jobs without a row. */
+  /** Current trigger row, fetched at the start of each attempt. Undefined for non-row jobs. */
   row: T extends string ? Required<JobRow<S, T>> : undefined;
   params: ParamsOutput<P>;
+  /** Table handlers with the permissions selected by `runAs`. */
   dbo: DBHandlerServer<S>;
+  /** Execution user, if any. System jobs retain their caller even with unrestricted `dbo`. */
   user: SessionUser["user"] | undefined;
+  /** Application dependencies returned by `createContext`. */
   context: Context;
-  /** An attempt released during graceful shutdown keeps its number when resumed. */
+  /**
+   * Run ID, attempt number and reason. Resuming after graceful shutdown keeps the attempt number.
+   */
   run: { id: string; attempt: number; reason: "trigger" | "rerun" | "retry" };
-  /** Cancellation and timeouts are cooperative: handlers must observe this signal. */
+  /** Signals cancellation or timeout. The handler must observe it to stop work. */
   signal: AbortSignal;
+  /** Updates completed and total counts. Both must be finite and satisfy `0 <= done <= total`. */
   progress: (done: number, total: number) => Promise<void>;
-  /** Update the numeric progress and message in a single write. */
+  /** Updates the counts and progress label in one write. Pass `null` to clear the label. */
   progressWithMessage: (done: number, total: number, message: string | null) => Promise<void>;
+  /** Updates the progress label without changing the counts. Pass `null` to clear it. */
   progressMessage: (message: string | null) => Promise<void>;
-  /** Append timestamped messages to this run's bounded log, preserving previous attempts. */
+  /** Appends timestamped messages to this run's bounded log, including across retries. */
   log: (message: string | readonly string[]) => Promise<void>;
-  /** Log a milestone and update the live progress label and optional counts in one write. */
+  /** Logs a milestone and updates the progress label and optional counts in one write. */
   logProgress: (
     message: string,
     progress?: NonNullable<JobRecord["progress_numeric"]>,
   ) => Promise<void>;
-  /** Append a non-fatal warning to this attempt, visible to readers of the warnings column. */
+  /** Appends a message to the `warnings` column without failing the attempt. */
   warn: (message: string) => Promise<void>;
+  /**
+   * Saves and retrieves JSON state across attempts of this run. `get` returns `undefined`
+   * until the first checkpoint is saved.
+   */
   checkpoint: { get<C>(): Promise<C | undefined>; set<C>(value: C): Promise<void> };
+  /** Fails the job immediately and skips any remaining retries. */
   fail: (reason: string) => never;
 };
 
+/** Defines when a job runs, which inputs it accepts and how each attempt executes. */
 export type JobDefinition<
   S = void,
   T extends JobTableName<S> | undefined = JobTableName<S> | undefined,
@@ -128,13 +160,14 @@ export type JobDefinition<
   (T extends JobTableName<S> ? { trigger: RowTrigger<S, T>; retention?: never }
   : {
       trigger: ScheduleTrigger | ManualTrigger;
-      /** Required for jobs without a row. "forever" keeps all history.
-       * Per-status strings shorthand maxAge; "forever" or omitted statuses keep their history.
-       * Cleanup runs periodically and preserves the current scheduling minute for deduplication.
+      /**
+       * History policy for manual and scheduled jobs. Cleanup preserves the current
+       * scheduling minute to prevent duplicate runs.
        */
       retention: JobRetention;
     });
 
+/** Job definitions keyed by the names used in `jobs.start` and `afterJobs`. */
 export type JobsConfig<S = void, Context = undefined> = Record<
   string,
   (
@@ -142,9 +175,10 @@ export type JobsConfig<S = void, Context = undefined> = Record<
     | Omit<JobDefinition<S, undefined, any, Context>, "params">
   ) & { params?: ParamsSchema }
 >;
+/** Configures the job worker and the table that stores its runs. */
 export type JobsOptions<S = void, Context = undefined> = {
   definitions: JobsConfig<S, Context>;
-  /** Application table managed through tableConfig. Defaults to prostgles_jobs. */
+  /** Table managed by `tableConfig` for job runs. Defaults to `prostgles_jobs`. */
   tableName?: string;
 };
 
@@ -173,48 +207,65 @@ export const jobControlStatuses: Record<JobControlOperation, readonly JobStatus[
   cancel: ["pending", "running"],
 };
 
+/** Controls the job linked to a row through its `jobIdColumn`. */
 export type JobControlOptions<S = void, Row extends AnyObject = AnyObject> = {
+  /** Identifies the source row. Supply all primary key columns. */
   row: AnyObject;
   operation: JobControlOperation;
+  /** Prepares the operation in the same transaction. Preserve the row and its job ID. */
   run?: (row: Row, dbx: DBTableHandlersFromSchema<S>) => MaybePromise<void>;
 };
+/** Controls a manual job by run ID or starts a new run. */
 export type ManualJobControlOptions<S = void> = {
-  /** Omit only when starting a new manual job with startOrRetry. */
+  /** Run to control. Omit only for a new `startOrRetry` request. */
   jobId?: string;
+  /** Inputs for the new run. Supplied values override previous inputs on retry or rerun. */
   params?: Record<string, JobValue>;
   operation: JobControlOperation;
+  /** Prepares the operation in the same transaction. `job` is undefined for a new run. */
   run?: (context: {
     job: JobRecord | undefined;
     params: Record<string, JobValue>;
     dbx: DBTableHandlersFromSchema<S>;
   }) => MaybePromise<void>;
 };
-/** Uses the execution request/user, or an explicit userId. Calls without either are trusted server operations.
- * Mutations create their own transaction unless explicitly bound with withTransaction.
+/**
+ * Starts, reads and controls job runs. Mutations use a new transaction unless bound with
+ * `withTransaction`. Calls without an execution user or explicit `userId` are trusted server
+ * operations. `control` requires an execution user.
  */
 export type Jobs = {
-  /** Bind to this instance's dbx from dbo.tx, withClientDbTx or a table hook. Rejects after it finishes. */
+  /**
+   * Binds operations to this instance's `dbx` from `dbo.tx`, `withClientDbTx` or a table hook.
+   * The binding expires when the transaction ends.
+   */
   withTransaction: (dbx: object) => Jobs;
-  /** User reads obey the jobs table's publish.select fields and filters. */
+  /** Reads a run by ID. For a user, the jobs table's `publish.select` limits rows and fields. */
   get: (id: string, options?: { userId: string }) => Promise<Partial<JobRecord> | undefined>;
-  /** Server operation. Row jobs require a primary key and must satisfy trigger.when.
-   * Expose through a published function to authorize client calls, as with rerun.
+  /**
+   * Enqueues a job by name. Row jobs require `options.row` with the primary key and must
+   * satisfy `trigger.when`. Authorize client calls through a published server function.
    */
   start: (
     name: string,
     params?: Record<string, JobValue>,
     options?: { row?: JobRecord["target_row_pkey"]; userId?: string },
   ) => Promise<{ jobId: string }>;
-  /** Server operation. Expose through a published function to authorize client calls. */
+  /**
+   * Cancels a pending run or requests cancellation of a running job.
+   * Authorize client calls through a published server function.
+   */
   cancel: (id: string) => Promise<void>;
-  /** Server operation. The new run uses `options.userId` or the current user as its caller.
-   * It never inherits the previous run's caller. */
+  /**
+   * Creates a new run using the previous parameters plus any supplied overrides. The caller
+   * is `options.userId` or the current user. Authorize client calls through a published function.
+   */
   rerun: (
     id: string,
     params?: Record<string, JobValue>,
     options?: { userId: string },
   ) => Promise<{ jobId: string }>;
-  /** Requires an execution user. Uses the bound transaction, or creates its own. */
+  /** Applies an operation to a row or manual job on behalf of the current user. */
   control: {
     <S = void, Row extends AnyObject = AnyObject>(
       name: string,
@@ -231,27 +282,39 @@ type JobDefinitionOptions<
   P extends ParamsSchema,
   Context,
 > = {
+  /** Input schema used to validate job parameters and apply defaults. */
   params?: P;
-  /** Determines permissions for the trigger row lookup and the job handler's `dbo`.
-   * Defaults to "system". "user" uses the caller's permissions. */
+  /**
+   * Identity used for the row lookup and the handler's `dbo`. Defaults to `"system"`.
+   * `"user"` uses the caller's permissions and is unavailable for scheduled jobs.
+   */
   runAs?: "system" | "user" | { userId: string };
   /**
-   * Failures and stalled executions have separate retry budgets and backoff counts.
-   * Graceful shutdowns consume neither.
+   * Retry policy for failed attempts and stalled workers. Each has its own limit and backoff
+   * count. Graceful shutdowns consume neither.
    */
   retry?: {
+    /**
+     * Attempt limit including the first run. Failed attempts are retried only with a retry policy.
+     */
     maxAttempts: number;
-    /** Maximum stalled executions to recover from. Defaults to 3; 0 disables recovery. */
+    /** Maximum recoveries after a worker stalls. Defaults to 3. Set to 0 to disable recovery. */
     maxStalledCount?: number;
+    /** How the delay changes between retries. Defaults to `"fixed"`. */
     backoff?: "exponential" | "fixed";
+    /** Initial retry delay in milliseconds. Defaults to 1000. */
     delayMs?: number;
   };
+  /** Time limit per attempt in milliseconds. Expiry aborts the handler's `signal`. */
   timeoutMs?: number;
-  /** Conflicts use the job name and row primary key, or just the name for jobs without a row. */
+  /**
+   * How to handle an active run with the same job name and, for row jobs, primary key.
+   * Queue by default, request cancellation with `"replace"`, or reuse the active run with `"skip"`.
+   */
   onConflict?: "queue" | "replace" | "skip";
   /** Maximum parallel runs across workers. Defaults to 1. Same-key runs are serialized. */
   concurrency?: number;
-  /** JSON return values are saved to output when the job succeeds. */
+  /** Executes one attempt. Successful JSON results are stored in `output`. */
   run: (ctx: JobContext<S, T, P, Context>) => Promise<JobValue | void>;
 };
 type JobTableName<S> = S extends DBSchema ? keyof S & string : string;

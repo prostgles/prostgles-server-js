@@ -46,13 +46,19 @@ export type DBHandlerServerWithTx<
   WithTransactions = true,
 > = WithTransactions extends true ? { tx: TX<TH> } : Record<string, never>;
 
+/**
+ * Table and view handlers keyed by name for use on the server. Enable `transactions` to use `tx`.
+ */
 export type DBHandlerServer<
   Schema = void,
   WithTransactions = true,
 > = DBTableHandlersFromSchema<Schema> &
   DBHandlerServerWithTx<DBTableHandlersFromSchema<Schema>, WithTransactions>;
 
-/** Publish-aware server wrappers for client requests; transactions and isView are unavailable. */
+/**
+ * Table handlers that enforce the caller's publish rules. Unpublished tables and methods can
+ * be absent. These handlers omit `isView` and `tx`. Use `withClientDbTx` for transactions.
+ */
 export type DBHandlerServerRestricted<Schema = void> =
   Schema extends DBSchema ?
     {
@@ -62,13 +68,19 @@ export type DBHandlerServerRestricted<Schema = void> =
     }
   : Record<string, Partial<Omit<ServerTableHandler, "isView">>>;
 
-/** @deprecated Use DBHandlerServer. */
+/**
+ * Server table and view handlers.
+ * @deprecated Use `DBHandlerServer`.
+ */
 export type DBOFullyTyped<Schema = void, WithTransactions = true> = DBHandlerServer<
   Schema,
   WithTransactions
 >;
 
-/** @deprecated Use DBHandlerServerRestricted. */
+/**
+ * Table handlers restricted by the caller's publish rules.
+ * @deprecated Use `DBHandlerServerRestricted`.
+ */
 export type DBOFullyTypedClient<Schema = void> = DBHandlerServerRestricted<Schema>;
 
 export type PublishFullyTyped<Schema = void> =

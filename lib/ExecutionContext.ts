@@ -8,7 +8,12 @@ import type { Prostgles } from "./Prostgles";
 type AuditExecutionContext = NonNullable<AuditTableRow["execution_context"]>;
 type AuditInvocation = AuditExecutionContext["invocations"][number];
 
+/** A server function or job in the current call chain, including its execution identity. */
 export type FunctionInvocation = Required<Extract<AuditInvocation, { type: "function" }>> & {
+  /**
+   * Row data from top-level `RowLookup` and `ValueLookup` inputs or a job's target row.
+   * These entries may contain only part of a row.
+   */
   relatedRecords: {
     argName: string;
     tableName: string;
@@ -16,21 +21,30 @@ export type FunctionInvocation = Required<Extract<AuditInvocation, { type: "func
   }[];
 };
 
+/**
+ * A table hook in the current call chain. `rowParts` contains the row data available to the hook.
+ */
 export type TriggerInvocation = Extract<AuditInvocation, { type: "trigger" }> & {
   rowParts: Record<string, unknown>[];
 };
 
+/** An explicit job control operation and the row it targets. */
 export type JobControlInvocation = Extract<AuditInvocation, { type: "jobControl" }> & {
   rowParts: Record<string, unknown>[];
 };
 
 type Invocation = FunctionInvocation | TriggerInvocation | JobControlInvocation;
 
-/** Correlation metadata only; database authorization still uses the explicit caller. */
+/**
+ * Links a request, function, hook or job to its originating run.
+ * Database permissions still come from the caller of each operation.
+ */
 export type ExecutionContext = Omit<AuditExecutionContext, "invocations" | "initiatedBy"> & {
-  /** Original caller, preserved when a job runs as a different user. */
+  /** Original caller's ID, or `null` for an automated run. Preserved across user changes. */
   readonly initiatedBy: Required<AuditExecutionContext>["initiatedBy"];
+  /** User for the current execution, if any. */
   user: undefined | SessionUser["user"];
+  /** Request associated with the execution, when one is available. */
   clientReq: undefined | AuthClientRequest;
   /** Invocation ancestry, oldest first. Parallel branches have separate lists. */
   invocations: Invocation[];

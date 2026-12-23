@@ -1,10 +1,16 @@
-import { getActionFunctions, ROW_ACTIONS_COLUMN } from "prostgles-types";
+import {
+  getActionFunctions,
+  isDefined,
+  ROW_ACTIONS_COLUMN,
+  type ActionFunction,
+} from "prostgles-types";
 import type { ParsedTableRule } from "../../PublishParser/PublishParser";
 import type { LocalParams, PGIdentifier } from "../DboBuilderTypes";
+import { QueryAccessError } from "../QueryAccessError";
 import type { ViewHandler } from "../ViewHandler/ViewHandler";
 import { prepareWhere } from "../ViewHandler/prepareWhere";
 import type { FieldSpec } from "./Functions/Functions";
-import { parseCaseExpression } from "./parseCaseExpression";
+import { getCaseExpression } from "./parseCaseExpression";
 import { replaceContextPlaceholders } from "../../PublishParser/getPublishedObjectFromResult";
 
 export const getRowActionsField = async (
@@ -12,45 +18,61 @@ export const getRowActionsField = async (
   tableRule: ParsedTableRule | undefined,
   localParams: LocalParams | undefined,
   tableAlias: PGIdentifier,
-  allowedFields: string[],
+  allowedFields: { select: string[]; filter: string[] },
 ): Promise<FieldSpec> => {
   const { clientReq, scope } = localParams ?? {};
   const { publishParser } = table.dboBuilder.prostgles;
-  const methods = clientReq && (await publishParser?.getAllowedFunctions(clientReq, undefined));
-  const publishParams =
-    clientReq && methods?.size ?
-      await publishParser?.getPublishParams(clientReq, undefined)
-    : undefined;
+  const { methods, publishParams } =
+    (clientReq && (await publishParser?.getAllowedFunctions(clientReq, undefined))) ?? {};
   const actionTable = {
     name: table.name,
-    columns: allowedFields.map((name) => ({ name, select: true })),
+    columns: allowedFields.select.map((name) => ({ name, select: true })),
   };
-  const expressions = await Promise.all(
-    Array.from(methods ?? []).flatMap(([name, method]) => {
-      if (scope && !scope.methods?.[name]) return [];
-      const lookups = getActionFunctions({ [name]: method }, actionTable).map(({ lookup }) =>
-        replaceContextPlaceholders(lookup.filter ?? {}, publishParams, "runtime"),
-      );
-      if (!lookups.length) return [];
-      return [
-        parseCaseExpression(
-          {
-            $case: lookups.map((filter) => [filter, name]),
-          },
-          (filter) =>
-            prepareWhere(table, {
-              filter,
-              select: undefined,
-              tableRule,
-              localParams,
-              tableAlias,
-              filterFields: tableRule?.select?.filterFields,
-            }),
-          true,
-        ),
-      ];
-    }),
-  );
+  const prepareLookup = async ({ lookup }: ActionFunction) => {
+    /* ValueLookup validation also filters by the supplied value. */
+    if (lookup.type === "ValueLookup" && !allowedFields.filter.includes(lookup.column)) {
+      return { lookup, preparedWhere: undefined };
+    }
+    const preparedWhere = await prepareWhere(table, {
+      filter: replaceContextPlaceholders(lookup.filter ?? {}, publishParams, "runtime"),
+      select: undefined,
+      tableRule,
+      localParams,
+      tableAlias,
+      filterFields: allowedFields.filter,
+    }).catch((error: unknown) => {
+      if (error instanceof QueryAccessError) {
+        return;
+      }
+      throw error;
+    });
+    return { lookup, preparedWhere };
+  };
+  const expressions = (
+    await Promise.all(
+      Array.from(methods ?? [], async ([name, method]) => {
+        if (scope && !scope.methods?.[name]) {
+          return;
+        }
+        const lookups = getActionFunctions({ [name]: method }, actionTable);
+        const branches = await Promise.all(lookups.map(prepareLookup));
+        /* An inaccessible required input makes the entire function unusable. */
+        if (
+          branches.some(
+            ({ preparedWhere, lookup }) => !preparedWhere && !lookup.optional && !lookup.nullable,
+          )
+        ) {
+          return;
+        }
+        const available = branches.flatMap(({ preparedWhere }) =>
+          preparedWhere ? [{ preparedWhere, result: name }] : [],
+        );
+        if (available.length) {
+          return getCaseExpression(available);
+        }
+      }),
+    )
+  ).filter(isDefined);
   return {
     name: ROW_ACTIONS_COLUMN,
     type: "computed",

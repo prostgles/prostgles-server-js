@@ -18,20 +18,22 @@ import type { PermissionScope } from "../PublishParser/publishTypesAndUtils";
 import { runClientMethod, runClientRequest, runClientSqlRequest } from "../runClientRequest";
 import { getClientSchema } from "./getClientSchema";
 
+/** Database operations and schema available to one caller under the selected permission scope. */
 export type ClientHandlers<S = void> = {
+  /** Runs raw SQL if `publishRawSQL` permits it and any supplied scope enables `allowSql`. */
   clientSql: SQLHandler;
   clientDb: DBHandlerServerRestricted<S>;
   /**
-   * Bind permission-checked table handlers to an active transaction from this instance.
-   * The caller owns the transaction; caught request errors still roll it back.
+   * Binds permission-checked handlers to an active transaction from this instance.
+   * The caller owns the transaction. Caught request errors still roll it back.
    */
   getClientDbForTransaction: (
     transactionDb: DBHandlerServerRestricted<S>,
   ) => DBHandlerServerRestricted<S>;
   /**
-   * Runs permission-checked table operations in a transaction. Requires transactions: true.
-   * Caught table request errors also roll back the transaction.
-   * A runId attributes calls made through the supplied clientDb.
+   * Runs permission-checked operations in a transaction. Requires `transactions: true`.
+   * Caught table request errors also roll back the transaction. Calls through the supplied
+   * handlers inherit the request's `runId`.
    */
   withClientDbTx: <R>(
     callback: (clientDb: DBHandlerServerRestricted<S>) => R | Promise<R>,
@@ -40,6 +42,7 @@ export type ClientHandlers<S = void> = {
   clientSchema: ClientSchema;
 };
 
+/** Identifies the caller by an existing request or by a trusted server-supplied user ID. */
 export type ClientDBHandlerRequest =
   | (AuthClientRequest & { runId?: never })
   | {
@@ -55,6 +58,10 @@ export type ClientDBHandlerRequest =
       res?: never;
     };
 
+/**
+ * Creates handlers for the caller's published schema. Pass `undefined` for the scope to use
+ * the caller's full published access. A schema type argument only narrows the TypeScript view.
+ */
 export type GetClientDBHandlers<ClientSchema = void> = <NarrowedClientSchema = ClientSchema>(
   clientReq: ClientDBHandlerRequest,
   scope: PermissionScope | undefined,

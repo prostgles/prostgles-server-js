@@ -91,13 +91,10 @@ export const getNewQuery = async (
         name: ROW_ACTIONS_COLUMN,
         type: "computed",
         resolve: () =>
-          getRowActionsField(
-            viewHandler,
-            tableRules,
-            localParams,
-            selectExpressionAlias,
-            allowedSelectFields,
-          ),
+          getRowActionsField(viewHandler, tableRules, localParams, selectExpressionAlias, {
+            select: allowedSelectFields,
+            filter: allowedFilterFields,
+          }),
       },
     ],
     isView: viewHandler.isView,

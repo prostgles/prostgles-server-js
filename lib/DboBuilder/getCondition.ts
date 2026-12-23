@@ -1,8 +1,9 @@
 import { pickKeys, type AnyObject } from "prostgles-types";
-import { parseFilterItem } from "../Filtering/Filtering";
+import { matchesFilterKey, parseFilterItem } from "../Filtering/Filtering";
 import type { ParsedTableRule } from "../PublishParser/PublishParser";
 import type { ExistsFilterConfig, LocalParams, PGIdentifier } from "./DboBuilder";
 import { pgp } from "./DboBuilder";
+import { QueryAccessError } from "./QueryAccessError";
 import { FUNCTIONS } from "./QueryBuilder/Functions/Functions";
 import { type SelectItemValidated } from "./QueryBuilder/QueryBuilder";
 import type { ViewHandler } from "./ViewHandler/ViewHandler";
@@ -24,7 +25,7 @@ export async function getCondition(
   params: {
     filter: AnyObject;
     select: SelectItemValidated[] | undefined;
-    allowed_colnames: string[];
+    allowedColumnNames: string[];
     tableAlias?: PGIdentifier;
     localParams?: LocalParams;
     tableRules?: ParsedTableRule;
@@ -36,7 +37,7 @@ export async function getCondition(
   const {
     filter: rawFilter,
     select,
-    allowed_colnames,
+    allowedColumnNames,
     tableAlias,
     localParams,
     tableRules,
@@ -60,9 +61,9 @@ export async function getCondition(
     if (!isArray(funcArgs)) {
       throw `A function filter must contain an array. E.g: { $funcFilterName: ["col1"] } \n but got: ${JSON.stringify(pickKeys(filter, [f.name]))} `;
     }
-    const fields = this.parseFieldFilter(f.getFields(funcArgs), true, allowed_colnames);
+    const fields = this.parseFieldFilter(f.getFields(funcArgs), true, allowedColumnNames);
 
-    const disallowedCols = fields.filter((fname) => !allowed_colnames.includes(fname));
+    const disallowedCols = fields.filter((fname) => !allowedColumnNames.includes(fname));
     if (disallowedCols.length) {
       throw `Invalid/disallowed columns found in function filter: ${disallowedCols}`;
     }
@@ -71,7 +72,7 @@ export async function getCondition(
       f.getQuery({
         args: funcArgs,
         allColumns: this.columns,
-        allowedFields: allowed_colnames,
+        allowedFields: allowedColumnNames,
         tableAliasRaw: tableAlias?.raw,
       }),
     );
@@ -130,7 +131,7 @@ export async function getCondition(
         (isHaving && s.type === "aggregation")
       ) {
         /** Selected computed cols are allowed for filtering without checking. Why not allow all?! */
-        if (s.type !== "column" || allowed_colnames.includes(s.alias)) {
+        if (s.type !== "column" || allowedColumnNames.includes(s.alias)) {
           return true;
         }
       }
@@ -141,7 +142,7 @@ export async function getCondition(
   /* Add remaining allowed fields */
   const remainingNonSelectedColumns: SelectItemValidated[] = p.allColumns
     .filter(
-      (c) => allowed_colnames.includes(c.name) && !allowedSelect.find((s) => s.alias === c.name),
+      (c) => allowedColumnNames.includes(c.name) && !allowedSelect.find((s) => s.alias === c.name),
     )
     .map(
       (f) =>
@@ -161,7 +162,7 @@ export async function getCondition(
             f.getQuery({
               tableAliasRaw: tableAlias,
               allColumns: this.columns,
-              allowedFields: allowed_colnames,
+              allowedFields: allowedColumnNames,
             }),
           selected: false,
           column_udt_type:
@@ -176,7 +177,7 @@ export async function getCondition(
       filter,
       complexFilterKey,
       tableAliasRaw: tableAlias?.raw,
-      allowed_colnames,
+      allowedColumNames: allowedColumnNames,
       columns: this.columns,
     });
     complexFilters.push(complexFilter.condition);
@@ -197,16 +198,10 @@ export async function getCondition(
   );
 
   const selectAliases = allowedSelect.map((s) => s.alias);
-  const invalidColumn = filterKeys.find(
-    (filterKey) =>
-      !selectAliases.find(
-        (alias) =>
-          alias === filterKey ||
-          (filterKey.startsWith(alias) &&
-            (filterKey.slice(alias.length).includes("->") ||
-              filterKey.slice(alias.length).includes("."))),
-      ),
+  const invalidColumns = filterKeys.filter(
+    (key) => !selectAliases.some((alias) => matchesFilterKey({ key, alias })),
   );
+  const [invalidColumn] = invalidColumns;
 
   if (invalidColumn) {
     const selectItem = select?.find((s) => s.alias === invalidColumn);
@@ -225,7 +220,18 @@ export async function getCondition(
       const allowedCols = allowedSelect
         .map((s) => (s.type === "column" ? s.getQuery() : s.alias))
         .join(", ");
-      const errMessage = `${this.name}.${invalidColumn} is invalid/disallowed for filtering. Allowed columns: ${allowedCols}`;
+      const invalidFields =
+        invalidColumns.length === 1 ?
+          `${this.name}.${invalidColumn} is`
+        : `${this.name} fields ${invalidColumns.join(", ")} are`;
+      const errMessage = `${invalidFields} invalid/disallowed for filtering. Allowed columns: ${allowedCols}`;
+      if (
+        invalidColumns.every((key) =>
+          this.column_names.some((alias) => matchesFilterKey({ key, alias })),
+        )
+      ) {
+        throw new QueryAccessError(errMessage);
+      }
       throw errMessage;
     }
   }

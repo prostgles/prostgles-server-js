@@ -104,6 +104,7 @@ export type DbTxTableHandlers = {
 
 export type SQLHandlerServer = SQLHandler<LocalParams>;
 
+/** Runtime table handlers available to server callbacks. `tx` requires `transactions`. */
 export type DBHandlerServerInternal<TH = TableHandlers> = TH & {
   tx?: TX<TH>;
 };

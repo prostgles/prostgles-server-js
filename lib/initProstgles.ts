@@ -21,17 +21,12 @@ import { getAdminClient } from "./DboBuilder/runSql/getAdminClient";
 import type { ClientDBHandlerRequest, GetClientDBHandlers } from "./WebsocketAPI/getClientHandlers";
 import type { Jobs } from "./Jobs/JobTypes";
 
-/**
- * Database connection details
- */
-export type DbConnection =
-  /**
-   * Connection URI
-   */
-  string | pg.IConnectionParameters<pg.IClient>;
+/** PostgreSQL connection URI or connection parameters. */
+export type DbConnection = string | pg.IConnectionParameters<pg.IClient>;
 export type DbConnectionOpts = pg.IDefaults;
 
 export type PGP = pgPromise.IMain<{}, pg.IClient>;
+/** The pg-promise database used for direct SQL queries and transactions. */
 export type DB = pgPromise.IDatabase<{}, pg.IClient>;
 
 export type UpdatableOptions<
@@ -75,28 +70,39 @@ export type OnInitReason =
       type: "init" | "prgl.restart" | "TableConfig" | "dbo.refresh";
     };
 
+/** Database access and schema information shared by `createContext` and `onReady`. */
 type OnReadyParamsCommon = {
+  /** Raw pg-promise database. Use `dbo` for table handlers. */
   db: DB;
   sql: SQLHandler;
   tables: TableSchema[];
+  /** What triggered initialization, such as a schema change or a configuration update. */
   reason: OnInitReason;
 };
 export type OnReadyParamsBasic = OnReadyParamsCommon & {
   dbo: DBHandlerServerInternal;
   context: any;
 };
+/** Database handlers, schema and application context passed to `onReady`. */
 export type OnReadyParams<S, Context = undefined> = OnReadyParamsCommon & {
   dbo: DBHandlerServer<S>;
   context: Context;
 };
 
+/** Releases resources owned by an application context before replacement or shutdown. */
 export type ContextCleanup = () => MaybePromise<void>;
+/** Database access and lifecycle callbacks available while creating the application context. */
 export type CreateContextParams<S> = OnReadyParamsCommon & {
   dbo: DBHandlerServer<S>;
-  /** Read at call time; undefined outside a job, function, client operation, or table hook. */
+  /**
+   * Returns the current execution when called. Outside a job, function, client operation
+   * or table hook it returns `undefined`.
+   */
   getExecution: () => ExecutionContext | undefined;
+  /** Registers a cleanup callback. Cleanups run in reverse order of registration. */
   onCleanup: (cleanup: ContextCleanup) => void;
 };
+/** Builds shared dependencies for one Prostgles instance after its database handlers are ready. */
 export type CreateContext<S, Context> = (params: CreateContextParams<S>) => MaybePromise<Context>;
 
 export type OnReadyCallback<S, SUser extends SessionUser, Context = undefined> = (
@@ -108,38 +114,46 @@ export type OnReadyCallbackBasic = (
   update: (newOpts: UpdatableOptions<void, SessionUser, any>, force?: true) => Promise<void>,
 ) => void | Promise<void>;
 
+/** Initialized server instance with database access, application context and lifecycle controls. */
 export type InitResult<
   S = void,
   SUser extends SessionUser = SessionUser,
   Context = undefined,
   ClientSchema = S,
 > = {
-  /** Inspect, cancel or rerun jobs. Pass userId to enforce client job access. */
+  /** Starts, inspects and controls background jobs. */
   jobs: Jobs;
+  /** Server table handlers, exposed as `dbo` in `onReady`. */
   db: DBHandlerServer<S>;
   context: Context;
   sql: SQLHandler;
+  /** Raw pg-promise database, exposed as `db` in `onReady`. */
   _db: DB;
+  /** pg-promise instance used to create `_db`. */
   pgp: PGP;
   io: ProstglesInitOptions<S, SUser, Context>["io"];
   /** Drop cached authentication and reconnect affected sessions, removing their subscriptions. */
   invalidateAuth: (sessionIds: readonly string[]) => void;
+  /** Closes connections, releases resources and stops the instance. Safe to call again. */
   destroy: () => Promise<boolean>;
-  /**
-   * Generated database public schema TS types for all tables and views
-   */
+  /** Generates TypeScript definitions for the database schema. */
   getTSSchema: typeof DboBuilder.prototype.getTsDefinitions;
+  /** Returns the current table and view metadata. */
   getSchema: typeof DboBuilder.prototype.getSchema;
+  /** Forces a rewrite of the generated schema file in `tsGeneratedTypesDir`. */
   reWriteDBSchema: () => Promise<void>;
+  /** Applies changed options. Pass `true` as the second argument to reapply unchanged values. */
   update: (newOpts: UpdatableOptions<S, SUser, Context>, force?: true) => Promise<void>;
+  /** Reinitializes the instance with its current options and returns the new handlers. */
   restart: () => Promise<InitResult<S, SUser, Context, ClientSchema>>;
   options: ProstglesInitOptions<S, SUser, Context>;
   /**
-   * Uses the configured client schema by default and accepts a publish-profile schema override.
-   * Only pass userId from trusted server code; never forward client-supplied input here.
+   * Builds handlers with the caller's published permissions. The generic defaults to the
+   * configured client schema. Only pass a `userId` chosen by trusted server code.
    */
   getClientDBHandlers: GetClientDBHandlers<ClientSchema>;
 
+  /** Resolves PostgreSQL type information for query result fields. */
   getFieldsWithTypes: typeof DboBuilder.prototype.getDetailedFieldInfo;
 };
 

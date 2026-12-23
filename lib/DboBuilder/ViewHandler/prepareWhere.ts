@@ -110,7 +110,7 @@ export const prepareWhere = async (
       const itemInfo = await getCondition.bind(viewHandler)({
         filter: { ...fullFilter },
         select,
-        allowed_colnames:
+        allowedColumnNames:
           isForcedFilterBypass ?
             viewHandler.column_names.slice(0)
           : viewHandler.parseFieldFilter(filterFields),

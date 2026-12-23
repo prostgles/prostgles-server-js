@@ -36,21 +36,29 @@ type Awaitable<T> = T | Promise<T>;
 export type ExpressReq = Request;
 export type ExpressRes = Response;
 
+/**
+ * Network details from the HTTP request or socket handshake. Server-side user requests
+ * have an empty `ip_address` and no other network details.
+ */
 export type LoginClientInfo = {
+  /** Client IP reported by Express or Socket.IO. */
   ip_address: string;
+  /** Address of the peer connected to the server, which may be a proxy. */
   ip_address_remote: string | undefined;
+  /** Value of the `X-Real-IP` request header, when present. */
   x_real_ip: string | undefined;
   user_agent: string | undefined;
 };
 
+/** Session identity and expiry information used for login and socket caching. */
 export type BasicSession = {
-  /** Must be hard to brute-force */
+  /** Secret session identifier. Use an unpredictable value. */
   sid: string;
 
-  /** UNIX millisecond timestamp */
+  /** Session expiry as a Unix timestamp in milliseconds. */
   expires: number;
 
-  /** On expired */
+  /** How to handle expiry. With the socket auth guard enabled, `"redirect"` requests a reload. */
   onExpiration: "redirect" | "show_error";
 };
 
@@ -60,9 +68,15 @@ type HttpClientRequest = {
   res: ExpressRes;
   socket?: undefined;
 };
+/** An incoming Socket.IO connection or an Express request and response. */
 export type NetworkClientRequest = SocketClientRequest | HttpClientRequest;
+/** Request used to resolve the caller, including server-side requests made with a user ID. */
 export type AuthClientRequest = NetworkClientRequest | ServerSideRequest;
 
+/**
+ * OAuth providers and their Passport credentials. Each provider can pass `authOpts` to
+ * `passport.authenticate` when starting login.
+ */
 export type ThirdPartyProviders = {
   facebook?: Pick<FacebookStrategy, "clientID" | "clientSecret"> & {
     authOpts?: AuthenticateOptions;
@@ -76,6 +90,7 @@ export type ThirdPartyProviders = {
   microsoft?: Pick<MicrosoftStrategyOptions, "clientID" | "clientSecret"> & {
     authOpts?: AuthenticateOptions;
   };
+  /** Custom OAuth 2.0 strategy with optional display details for the login screen. */
   customOAuth?: OAuth2Strategy.StrategyOptions & {
     authOpts?: AuthenticateOptions;
     displayName?: string;
@@ -85,47 +100,36 @@ export type ThirdPartyProviders = {
 
 type PasswordRegisterResponse = AuthOutput<"register">;
 
-/**
- * Users have to provide an email and optionally a password.
- * Account should be activated after email confirmation
- */
+/** Email registration settings. The application creates the account and handles confirmation. */
 export type SignupWithEmail = {
-  /**
-   * Defaults to 8
-   */
+  /** Minimum length of a supplied password, in characters. Defaults to 8. */
   minPasswordLength?: number;
 
-  /**
-   * If true, the user will have to provide a password
-   */
+  /** Requires a password at registration. Defaults to `false`. */
   requirePassword?: boolean;
 
   /** Require an invitation token and hide public signup from clients. */
   requireInvitation?: boolean;
 
   /**
-   * Called when the user has registered.
+   * Handles signup after Prostgles checks the required fields and password length.
+   * Validate any invitation token here before creating the account.
    */
   onRegister: (data: {
     email: AuthInput<"register">["username"];
 
-    /**
-     * Password after validation.
-     * Will be empty if requirePassword is false
-     */
+    /** Password supplied at registration, or an empty string if omitted. */
     password: string;
     invitationToken: AuthInput<"register">["invitationToken"];
     clientInfo: LoginClientInfo;
 
-    /**
-     * Returns a URL that the user can click or enter the verification code to confirm their email address.
-     * Will point to /auth/magic-link?email=...&code=... by default
-     */
+    /** Builds an email confirmation URL from the website URL, email address and code. */
     getConfirmationUrl: (data: { code: string; websiteUrl: string }) => string;
     req: ExpressReq;
   }) => Awaitable<PasswordRegisterResponse>;
 };
 
+/** Profile and tokens returned by the selected OAuth provider. */
 export type AuthProviderUserData =
   | {
       provider: "google";
@@ -158,6 +162,7 @@ export type AuthProviderUserData =
       refreshToken: string;
     };
 
+/** Local credentials or OAuth profile used to register a user. */
 export type RegistrationData =
   | {
       provider: "email";
@@ -168,16 +173,15 @@ export type RegistrationData =
     }
   | AuthProviderUserData;
 
+/** Configures provider login and the checks performed on the OAuth callback. */
 export type LoginWithOAuthConfig<S> = {
   OAuthProviders: ThirdPartyProviders;
 
-  /**
-   * Required for social login callback
-   */
+  /** Public website URL used to build provider callback URLs. */
   websiteUrl: string;
 
   /**
-   * Used to stop abuse
+   * Checks the callback request before Passport authenticates it. Return a failure to stop login.
    */
   onProviderLoginStart?: (data: {
     provider: IdentityProvider;
@@ -190,9 +194,7 @@ export type LoginWithOAuthConfig<S> = {
     AuthResponse.OAuthRegisterSuccess | AuthResponse.OAuthRegisterFailure | AuthResponse.AuthFailure
   >;
 
-  /**
-   * Used to identify abuse
-   */
+  /** Handles an error returned by Passport while authenticating the provider callback. */
   onProviderLoginFail?: (data: {
     provider: IdentityProvider;
     error: any;
@@ -204,33 +206,34 @@ export type LoginWithOAuthConfig<S> = {
   }) => void | MaybePromise<void>;
 };
 
+/** User data for a session, split into the server identity and the profile sent to the client. */
 export type SessionUser<
   ServerUser extends UserLike = UserLike,
   ClientUser extends UserLike = UserLike,
 > = {
   /**
-   * This user will be available in all server-side prostgles options
-   * id and type values will be available in the prostgles.user session variable in postgres
-   * */
+   * Server-side user used by publish rules and callbacks. PostgreSQL receives `id`, `type`
+   * and any additional fields selected by `auth.sessionFields`.
+   */
   user: ServerUser;
 
-  /**
-   * If true, this is a public/non registered user that can login. Used in UI
-   */
+  /** Marks a guest user who can still visit the login page. */
   isAnonymous?: boolean;
 
-  /**
-   * User data sent to the authenticated client
-   */
+  /** Profile sent to the client. Include only fields the client may see. */
   clientUser: ClientUser;
 
-  /** Validated session metadata used when auth.cacheSession is enabled. */
+  /** Session metadata for `auth.cacheSession`. Its `sid` must match the request. */
   session?: BasicSession;
 };
 
 type AllNeverAndOptional<T> = {
   [P in keyof T]?: never;
 };
+/**
+ * Resolved authentication result with the request's session ID, if present.
+ * A session ID alone does not imply that a user was found.
+ */
 export type AuthResultWithSID<SU = SessionUser> =
   | (SU & { sid: string | undefined; error?: undefined; preferredLogin?: undefined })
   | (AllNeverAndOptional<SU> & {
@@ -239,12 +242,14 @@ export type AuthResultWithSID<SU = SessionUser> =
       preferredLogin?: NonNullable<ClientSchema["auth"]>["preferredLogin"];
     });
 
+/** Result of a session lookup. For a guest, return a preferred login method or `undefined`. */
 export type AuthResult<SU = SessionUser> =
   | SU
   | undefined
   | (AllNeverAndOptional<SU> & {
       preferredLogin?: NonNullable<ClientSchema["auth"]>["preferredLogin"];
     });
+/** Possible `getUser` results, including a failure or a request to start a new HTTP session. */
 export type AuthResultOrError<SU = SessionUser> =
   | AuthResponse.AuthFailure
   | AuthResponse.AuthFailure["code"]
@@ -252,30 +257,31 @@ export type AuthResultOrError<SU = SessionUser> =
   | {
       type: "new-session";
 
-      /**
-       * If provided must login the user. Used for passwordless admin and public users
-       */
+      /** Session to set as a cookie before redirecting. Available only on HTTP requests. */
       session: BasicSession;
       reqInfo: HttpClientRequest;
     };
 
+/** Database access and a user lookup bound to the current request. */
 export type AuthRequestParams<S, SUser extends SessionUser> = {
   db: DB;
   dbo: DBHandlerServer<S>;
+  /** Looks up the user for this request. */
   getUser: () => Promise<AuthResultWithSID<SUser>>;
 };
 
+/** Resolves users for network and server-side requests and optionally manages login routes. */
 export type AuthConfig<S = void, SUser extends SessionUser = SessionUser> = {
   /**
-   * Name of the cookie or socket handshake query param that represents the session id.
-   * Defaults to "session_id"
+   * Name of the session cookie or socket handshake field. Defaults to `session_id`.
+   * Socket.IO reserves `sid`.
    */
   sidKeyName?: string;
 
   /**
-   * Awaited before HTTP/socket auth actions.
-   * If session is returned then will set cookie and redirect
-   * Failure will stop the auth process
+   * Checks incoming sockets and requests handled by the Express auth middleware.
+   * Return nothing to continue or an error to reject. Returning a session sets the HTTP
+   * cookie and redirects. A socket that receives a session result disconnects.
    */
   onUseOrSocketConnected?: (
     sid: string | undefined,
@@ -284,13 +290,8 @@ export type AuthConfig<S = void, SUser extends SessionUser = SessionUser> = {
   ) => Awaitable<void | { error: string; httpCode: 400 | 401 | 403 } | { session: BasicSession }>;
 
   /**
-   * Required to allow self-managed or managed (by setting up loginSignupConfig) authentication.
-   * HTTP/socket requests only; server-side userId requests use findUser.
-   * Used in:
-   * - publish - userData and/or sid (in testing) are passed to the publish function
-   * - auth.expressConfig.use - express middleware to get user data and
-   *    undefined sid is allowed to enable public users
-   * - websocket auth guard - when session expires tells the client to reload to be redirected to login
+   * Resolves an HTTP or socket session for authentication and publish rules. Requests without
+   * a session ID receive `undefined` for `sid`. Use `findUser` for server-side user ID lookups.
    */
   getUser: (
     sid: string | undefined,
@@ -301,36 +302,33 @@ export type AuthConfig<S = void, SUser extends SessionUser = SessionUser> = {
   ) => Awaitable<AuthResultOrError<SUser>>;
 
   /**
-   * Used in functions and server-side userId requests.
+   * Finds a user matching the supplied filter for function access and server-side requests.
+   * Apply the entire filter, including any conditions from the function group.
    */
   findUser: (
     userFilter: FullFilter<void, void>,
     dbo: DBHandlerServer<S>,
   ) => Awaitable<SUser["user"] | undefined>;
 
-  /**
-   * Controls which fields from user are available in postgres session variable.
-   * "id" and "type" are always included.
-   */
+  /** Extra fields for the PostgreSQL session. `id` and `type` are always included. */
   sessionFields?: FieldFilter<SUser["user"]>;
 
-  /**
-   * Will setup auth routes under authRoutesBasePath (defaults to /auth).
-   */
+  /** Installs Express routes for login, logout and any enabled registration methods. */
   loginSignupConfig?: LoginSignupConfig<S, SUser>;
 
   /**
-   * Response time rounding in milliseconds to prevent timing attacks on login. Login response time should always be a multiple of this value. Defaults to 500 milliseconds
+   * Delay interval for failed login and registration responses in milliseconds. Defaults to 500.
    */
   responseThrottle?: number;
 
   /**
-   * Reuse getUser results per socket when they include session metadata.
-   * Expiry closes the socket. Call invalidateAuth when cached user permissions change.
+   * Caches `getUser` results per socket when they include session metadata. Expiry closes the
+   * socket. Call `invalidateAuth` when cached permissions change.
    */
   cacheSession?: boolean;
 };
 
+/** Outcome of login. Return a session, a success code for a further step, or a failure code. */
 export type LoginResponse =
   | {
       session: BasicSession;
@@ -342,6 +340,10 @@ export type LoginResponse =
     }
   | Extract<AuthOutput<"login">, { success: false }>["code"];
 
+/**
+ * Magic link ID or email and one-time code to verify. `returnToken` requests the session ID
+ * in the response instead of a session cookie.
+ */
 export type MagicLinkOrOTPData =
   | (Extract<AuthInput<"magicLinkOrOTP">, { id: string }> & {
       type: "magic-link";
@@ -373,40 +375,42 @@ export const getMagicLinkUrl = ({
   confirmationUrl.searchParams.set("code", code);
   return confirmationUrl.toString();
 };
+/** Credentials passed to `login`. Use `type` to distinguish a local login from OAuth. */
 export type LoginParams =
   | ({
       type: "username";
     } & AuthRequest.LoginData)
   | ({ type: "OAuth" } & AuthProviderUserData);
 
+/** Express routes and application callbacks for signing in, registering and signing out. */
 export type LoginSignupConfig<S, SUser extends SessionUser> = {
-  /**
-   * Express app instance. If provided Prostgles will attempt to set sidKeyName to user cookie
-   */
+  /** Express application that serves the auth routes and receives the user middleware. */
   app: Express;
 
-  /** Defaults to /auth. Must start with / and cannot be empty, / or end with /. */
+  /** Prefix for auth routes. Defaults to `/auth`. Start with `/` and omit the trailing slash. */
   authRoutesBasePath?: string;
 
   /**
-   * Options used in setting the cookie after a successful login
+   * Express session cookie options. Overrides the defaults, including `httpOnly`, `secure`
+   * and `sameSite`.
    */
   cookieOptions?: AnyObject;
 
   /**
-   * False by default. If false and userRoutes are provided then the socket will request window.location.reload if the current url is on a user route.
+   * Disables the route check for socket clients. With `publicRoutes` configured, the guard
+   * requests a reload when an unauthenticated client visits a protected path.
    */
   disableSocketAuthGuard?: boolean;
 
   /**
-   * If provided, any client requests to NOT these routes (or their subroutes) will be redirected to loginRoute (if logged in) and then redirected back to the initial route after logging in
-   * If logged in the user is allowed to access these routes
+   * Paths and subpaths accessible without login. The GET handler redirects unauthenticated
+   * visitors on protected paths to login with a `returnURL`.
    */
   publicRoutes?: string[];
 
   /**
-   * Will be called after a GET request is authorised
-   * This means that
+   * Serves GET requests that pass the route checks, including public pages.
+   * Use `res` to send the response.
    */
   onGetRequestOK?: (
     req: ExpressReq,
@@ -415,13 +419,8 @@ export type LoginSignupConfig<S, SUser extends SessionUser> = {
   ) => Awaitable<void>;
 
   /**
-   * If defined, will enable:
-   * - GET /auth/magic-link/:id route.
-   * - POST /auth/magic-link { email, code } route.
-   * The /auth prefix is configurable through authRoutesBasePath.
-   * Successful requests that return a session will be logged in
-   * and redirected to the returnUrl if set.
-   * Otherwise just the response will be sent
+   * Verifies a magic link or one-time code. Enables GET and POST under `/magic-link` within
+   * the auth route prefix. Return a session to sign in or a response to send directly.
    */
   onMagicLinkOrOTP?: (
     data: MagicLinkOrOTPData,
@@ -439,19 +438,18 @@ export type LoginSignupConfig<S, SUser extends SessionUser> = {
       }
   >;
 
+  /** Enables email registration and configures password and invitation requirements. */
   signupWithEmail?: SignupWithEmail;
 
+  /** Enables login through the configured OAuth providers. */
   loginWithOAuth?: LoginWithOAuthConfig<S>;
 
-  /**
-   * Used to hint to the client which login mode is available
-   * Defaults to username and password
-   */
+  /** Login form shown to the client. Defaults to `"email+password"`. */
   localLoginMode?: LocalLoginMode;
 
   /**
-   * If provided then the user will be able to login with a username and/or password
-   * through the POST /auth/login route (prefix configurable through authRoutesBasePath).
+   * Authenticates local credentials or an OAuth profile. Return a session to sign in,
+   * a success code for a further step, or a failure code.
    */
   login: (
     params: LoginParams,
@@ -461,5 +459,6 @@ export type LoginSignupConfig<S, SUser extends SessionUser> = {
     getMagicLinkUrl: (data: MagicLinkOrOTPData, websiteUrl: string) => string,
   ) => Awaitable<LoginResponse>;
 
+  /** Ends the session identified by the cookie when the user signs out. */
   logout: (sid: string | undefined, dbo: DBHandlerServer<S>, db: DB) => Awaitable<void>;
 };

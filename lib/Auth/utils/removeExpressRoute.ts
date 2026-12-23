@@ -35,12 +35,10 @@ export const removeExpressRoute = (
   const { router, getStack } = getRouter(app);
   const newRoutes = getStack().filter((route) => {
     const path = route.route?.path;
-    const matchesForRemoval =
-      path &&
-      routePaths.some((routePath) => matchesRoute(routePath, path)) &&
-      (!method || route.route?.methods?.[method]);
-
-    return !matchesForRemoval;
+    if (typeof path !== "string" || (method && !route.route?.methods?.[method])) {
+      return true;
+    }
+    return !routePaths.some((routePath) => matchesRoute(routePath, path));
   });
   router.stack = newRoutes;
 };

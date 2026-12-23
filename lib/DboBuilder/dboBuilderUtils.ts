@@ -4,6 +4,7 @@ import type { DB, Prostgles } from "../Prostgles";
 import { asNameAlias } from "../utils/asNameAlias";
 import type { LocalParams, SortItem } from "./DboBuilderTypes";
 import { pgp } from "./DboBuilderTypes";
+import { QueryAccessError } from "./QueryAccessError";
 import { getSchemaFilter } from "./schema/getTablesForSchemaPostgresSQL";
 import type { ViewHandler } from "./ViewHandler/ViewHandler";
 
@@ -12,7 +13,11 @@ import { sqlErrCodeToMsg } from "./sqlErrCodeToMsg";
 import type { TableHandler } from "./TableHandler/TableHandler";
 import { USER_SESSION_SETTING } from "./sessionSettings";
 
-export const getErrorAsObject = (rawError: any) => {
+export const getErrorAsObject = (rawError: unknown): AnyObject => {
+  /* Keep restricted columns indistinguishable from unknown ones on the wire. */
+  if (rawError instanceof QueryAccessError) {
+    return rawError.toJSON();
+  }
   const serializedError = getSerialisableError(rawError);
   if (isObject(serializedError) && !Array.isArray(serializedError)) {
     return omitKeys(serializedError, ["stack"]);

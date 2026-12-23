@@ -193,11 +193,16 @@ const getAuditRowColumnOverrides = (allowedColumns: string[], idColumns: readonl
     | typeof AUDIT_TABLE_COLUMN_NAMES.new_row;
   const getSnapshotExpression = (snapshotColumn: SnapshotColumn, columns: string[]) => {
     const snapshot = asName(snapshotColumn);
-    const args = columns.flatMap((columnName) => [
-      as.text(columnName),
-      `${snapshot} -> ${as.text(columnName)}`,
-    ]);
-    return `CASE WHEN ${snapshot} IS NULL THEN NULL ELSE jsonb_build_object(${args.join(", ")}) END`;
+    /* Extract the allowed fields in one pass so large snapshots are decompressed only once. */
+    const fields = [...new Set(columns)].map((column) => `${asName(column)} jsonb`);
+    const projection =
+      fields.length ?
+        `(
+          SELECT to_jsonb(visible.*)
+          FROM jsonb_to_record(${snapshot}) AS visible(${fields.join(", ")})
+        )`
+      : `'{}'::jsonb`;
+    return `CASE WHEN ${snapshot} IS NOT NULL THEN ${projection} END`;
   };
 
   return {

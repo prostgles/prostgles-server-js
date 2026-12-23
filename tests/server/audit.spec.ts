@@ -62,6 +62,8 @@ export async function testAudit(parentDb: DB) {
       const fileTable = "audit_test_files";
       const documentTable = "audit_test_documents";
       const maskedTable = "audit_test_masked";
+      const wideTable = "audit_test_wide";
+      const wideColumns = Array.from({ length: 51 }, (_, index) => `field_${index}`);
       await writeFile(
         sqlFilePath,
         `
@@ -73,6 +75,7 @@ export async function testAudit(parentDb: DB) {
       CREATE TABLE IF NOT EXISTS audit_test_partitioned (id int PRIMARY KEY) PARTITION BY RANGE (id);
       CREATE TABLE IF NOT EXISTS audit_test_partition PARTITION OF audit_test_partitioned FOR VALUES FROM (0) TO (100);
       CREATE TABLE IF NOT EXISTS ${maskedTable} (id int, secret text, PRIMARY KEY (id, secret));
+      CREATE TABLE IF NOT EXISTS ${wideTable} (id int PRIMARY KEY, payload json, "other payload" json, ${wideColumns.map((name) => `${name} int`).join(", ")});
       CREATE OR REPLACE VIEW audit_test_view AS SELECT * FROM audit_test_existing;
     `,
       );
@@ -87,6 +90,7 @@ export async function testAudit(parentDb: DB) {
           audit_test_nopk: { idColumns: ["key"], excludeColumns: ["secret"] },
           [fileTable]: 1,
           [maskedTable]: 1,
+          [wideTable]: { excludeColumns: ["payload", "other payload"] },
         },
       };
       const sourcePublish = {
@@ -94,6 +98,8 @@ export async function testAudit(parentDb: DB) {
           select: { fields: { a: 1 }, forcedFilter: { b: "one" } },
         },
         [maskedTable]: { select: { fields: { id: 1 } } },
+        /* Overlapping field lists must produce a single projection per column. */
+        [wideTable]: { select: { fields: wideColumns.concat(wideColumns) } },
       } as const;
       let pauseSchema = false;
       let releaseSchema: (() => void) | undefined;
@@ -573,6 +579,68 @@ export async function testAudit(parentDb: DB) {
         const sourceClient = await result.getClientDBHandlers(clientRequest, undefined);
         assert(sourceClient.clientSchema.tableSchema.some(({ name }) => name === auditName));
         const clientAudit = sourceClient.clientDb[auditName]!;
+        /* More than 50 fields exceed jsonb_build_object's argument limit. The excluded
+           JSON escape is valid in json but cannot be converted to jsonb. */
+        await result.db.tx((dbx, rawTx) =>
+          executeSqlWithRollback(rawTx, async (tx) => {
+            await tx.none(`
+              INSERT INTO ${wideTable} (id, payload, "other payload") VALUES (1, '"\\u0000"', '"\\u0000"');
+              CREATE DOMAIN audit_payload AS json NOT NULL;
+              ALTER TABLE ${wideTable} ALTER COLUMN payload TYPE audit_payload;
+            `);
+            const reader = sourceClient.getClientDbForTransaction(dbx)[auditName]!;
+            const event = await reader.findOne!({ table_name: wideTable });
+            assert(event);
+            assert.deepEqual(event.new_id, {});
+            assert.deepEqual(
+              event.new_row,
+              Object.fromEntries(wideColumns.map((key) => [key, null])),
+            );
+            assert.equal(event.old_row, null);
+
+            /* Migrations backfill new columns before triggers are synchronized. */
+            await tx.none(`
+              ALTER TABLE ${wideTable} ADD COLUMN state text;
+              ALTER TABLE ${wideTable} RENAME COLUMN ${wideColumns[0]} TO renamed;
+              UPDATE ${wideTable} SET state = 'ready';
+            `);
+            const backfill = await tx.one<AuditTableRow>(
+              "SELECT * FROM audit_events WHERE table_name = $1 AND operation = 'UPDATE'",
+              [wideTable],
+            );
+            assert.equal(backfill.old_row?.state, null);
+            assert.equal(backfill.new_row?.state, "ready");
+            assert.equal(backfill.new_row.renamed, null);
+            assert.equal(backfill.new_row.payload, undefined);
+            assert.equal(backfill.new_row["other payload"], undefined);
+
+            const renamedTable = `${wideTable}_renamed`;
+            await tx.none(`
+              ALTER TABLE ${wideTable} RENAME TO ${renamedTable};
+              UPDATE ${renamedTable} SET state = 'renamed';
+            `);
+            const migrated = await tx.one<AuditTableRow>(
+              "SELECT * FROM audit_events WHERE table_name = $1",
+              [renamedTable],
+            );
+            assert.deepEqual(migrated.old_row, backfill.new_row);
+            assert.deepEqual(migrated.new_row, { ...backfill.new_row, state: "renamed" });
+
+            /* A stale exclusion must reject writes until the audit trigger is synchronized. */
+            for (const change of [
+              "RENAME COLUMN payload TO private_payload",
+              "DROP COLUMN payload",
+            ]) {
+              await assert.rejects(
+                tx.tx(async (migration) => {
+                  await migration.none(`ALTER TABLE ${renamedTable} ${change}`);
+                  await migration.none(`UPDATE ${renamedTable} SET state = 'changed'`);
+                }),
+                { code: "42703", message: /payload/ },
+              );
+            }
+          }),
+        );
         /* Time the newest visible page with the source table's inferred row and field rules. */
         await result.db.tx((dbx, rawTx) =>
           executeSqlWithRollback(rawTx, async (tx) => {

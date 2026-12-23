@@ -362,7 +362,12 @@ export class ViewHandler {
     allow_empty = true,
     allowed_cols?: string[],
   ): string[] {
-    return parseFieldFilter(fieldParams, allow_empty, allowed_cols ?? this.column_names.slice(0));
+    return parseFieldFilter(
+      fieldParams,
+      allow_empty,
+      allowed_cols ?? this.column_names,
+      this.columnSet,
+    );
   }
 }
 
