@@ -3,6 +3,7 @@ import type { TableHandler } from "../DboBuilder/TableHandler/TableHandler";
 import { prepareWhere } from "../DboBuilder/ViewHandler/prepareWhere";
 import { createExecutionContext, runTableHook } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
+import { advanceJobTrees } from "./advanceJobTrees";
 import { enqueueJob, getNewJob } from "./enqueueJob";
 import { getJobExecutionUserId, getJobUser } from "./getJobContext";
 import { getJobDefinition } from "./getJobDefinition";
@@ -19,14 +20,15 @@ export const startPendingJobs = async (
   if (!db) throw new Error("Database is not initialized");
   const jobsTableName = prostgles.jobs.tableSQL;
   const jobNames = Object.keys(prostgles.opts.jobs?.definitions ?? {});
+  await advanceJobTrees({ db, jobsTableName, batchSize: pendingChildBatchSize });
   const requests = await db.any<
     Pick<JobRecord, (typeof parentFields)[number]> & { child_name: string }
   >(
     `SELECT ${parentFields.join(", ")}, child.child_name
      FROM ${jobsTableName} AS parent, 
       unnest(child_jobs) WITH ORDINALITY AS child(child_name, position)
-     WHERE child_jobs IS NOT NULL 
-      AND child.child_name = ANY(\${jobNames}::text[])
+     WHERE child_jobs IS NOT NULL
+       AND child.child_name = ANY(\${jobNames}::text[])
      ORDER BY finished_at, id, child.position 
      LIMIT \${batchSize}
      OFFSET \${offset}`,
@@ -107,10 +109,12 @@ export const startPendingJobs = async (
           await getJobTableHandler(prostgles, { dbx, t }).insert({
             ...getNewJob({
               name: childJobName,
-              definition: childJobDefinition,
+              targetTable: parent.target_table,
+              retry: childJobDefinition.retry,
               targetRowPkey: primaryKey,
               userId,
               initiatedBy: parent.initiated_by,
+              parentJobId: parent.id,
             }),
             status: "failed",
             error: jobError(error),

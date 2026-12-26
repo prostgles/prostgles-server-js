@@ -45,7 +45,7 @@ export const controlManualJob = async <S>(
       dbx: transaction.dbx as unknown as DBTableHandlersFromSchema<S>,
     });
   const controlledJobId = operation === "cancel" && job ? job.id : randomUUID();
-  return withPreparedJob(prostgles, { id: controlledJobId, name }, prepare, async () => {
+  return withPreparedJob(prostgles, { id: controlledJobId, name }, prepare, async (preparedJob) => {
     if (operation === "cancel") {
       await transactionJobs.cancel(controlledJobId);
       return { jobId: controlledJobId };
@@ -56,7 +56,7 @@ export const controlManualJob = async <S>(
       name,
       {},
       {
-        jobId: controlledJobId,
+        preparedJob,
         userId: prostgles.getExecution()?.user?.id,
         reason: job ? "rerun" : "trigger",
         params,

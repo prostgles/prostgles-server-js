@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Prostgles } from "../Prostgles";
 import type { JobRecord } from "./JobTypes";
+import { hasUnsettledDescendantsSQL } from "./advanceJobTrees";
 import { getJobDefinition } from "./getJobDefinition";
 import { getJobTableHandler } from "./getJobTableHandler";
+import { retryableStatusesSQL } from "./jobTableConfig";
 
 export type ClaimedJob = NonNullable<Awaited<ReturnType<typeof claimJob>>>;
 
@@ -57,17 +59,29 @@ export const claimJob = async (prostgles: Prostgles, name: string) => {
     const concurrency = definition.concurrency ?? 1;
     if (+count >= concurrency) return;
     const { runAs } = definition;
+    const earlierRun = "(parent.created_at, parent.id) < (j.created_at, j.id)";
+    /* Explicit statuses let PostgreSQL use the partial indexes for retries and reruns. */
+    const treeConflict =
+      prostgles.jobs.isTreeRoot(name) ?
+        `OR (((parent.status = 'pending' AND parent.id = j.id)
+               OR (parent.status IN (${retryableStatusesSQL}) AND ${earlierRun}))
+             AND ${hasUnsettledDescendantsSQL(tableSQL)})`
+      : "";
     const claimed = await t.oneOrNone<Extract<JobRecord, { status: "running" }>>(
       `
       WITH next_job AS (
         SELECT j.id FROM ${tableSQL} j
         WHERE j.job_name = \${jobName} AND j.status = 'pending' AND j.run_at <= clock_timestamp()
           AND NOT EXISTS (
-            SELECT 1 FROM ${tableSQL} earlier
-            WHERE earlier.job_name = j.job_name
-              AND earlier.target_table IS NOT DISTINCT FROM j.target_table AND earlier.target_row_pkey = j.target_row_pkey
-              AND (earlier.status = 'running' OR (earlier.status = 'pending'
-                AND (earlier.created_at, earlier.id) < (j.created_at, j.id)))
+            SELECT 1 FROM ${tableSQL} parent
+            WHERE parent.job_name = j.job_name
+              AND parent.target_table IS NOT DISTINCT FROM j.target_table
+              AND parent.target_row_pkey = j.target_row_pkey
+              AND (
+                parent.status = 'running' OR parent.after_tree_jobs IS NOT NULL
+                OR (parent.status = 'pending' AND ${earlierRun})
+                ${treeConflict}
+              )
           )
         ORDER BY j.created_at, j.id FOR UPDATE SKIP LOCKED LIMIT 1
       )

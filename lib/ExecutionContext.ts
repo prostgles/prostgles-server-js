@@ -48,21 +48,29 @@ export type ExecutionContext = Omit<AuditExecutionContext, "invocations" | "init
   clientReq: undefined | AuthClientRequest;
   /** Invocation ancestry, oldest first. Parallel branches have separate lists. */
   invocations: Invocation[];
+  /** Outer jobs while a control prepares a run that has no database row yet. */
+  preparingParents?: JobIdentity[];
 };
+
+type JobIdentity = NonNullable<AuditExecutionContext["job"]>;
+export type PreparedJob = { id: string; parents: JobIdentity[] };
+
+export const getParentJobs = (execution: ExecutionContext | undefined) =>
+  execution?.job ? [...(execution.preparingParents ?? []), execution.job] : [];
 
 export const withPreparedJob = <T>(
   prostgles: Prostgles,
-  job: { id: string; name: string },
+  job: JobIdentity,
   prepare: () => Promise<void>,
-  operation: () => Promise<T>,
-) =>
-  prostgles.runWithExecution(
-    { ...createExecutionContext(prostgles.getExecution()), job },
-    async () => {
-      await prepare();
-      return operation();
-    },
-  );
+  operation: (preparedJob: PreparedJob) => Promise<T>,
+) => {
+  const parent = createExecutionContext(prostgles.getExecution());
+  const parents = getParentJobs(parent);
+  return prostgles.runWithExecution({ ...parent, job, preparingParents: parents }, async () => {
+    await prepare();
+    return operation({ id: job.id, parents });
+  });
+};
 
 /** Record the row parts available to the hook, including rows without primary keys. */
 export const runTableHook = <T>(

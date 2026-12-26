@@ -124,18 +124,28 @@ export const controlJob = async <S, Row extends AnyObject>(
         }
       };
       const jobId = options.operation === "cancel" && job ? job.id : randomUUID();
-      return withPreparedJob(prostgles, { id: jobId, name }, prepare, async () => {
+      return withPreparedJob(prostgles, { id: jobId, name }, prepare, async (preparedJob) => {
         if (options.operation === "cancel") {
           await prostgles.jobs.api.withTransaction(transaction.dbx).cancel(jobId);
           return { jobId };
         }
-        const { targetRow } = await enqueueJob(prostgles, transaction, name, targetRowPkey, {
-          jobId,
+        const enqueued = await enqueueJob(prostgles, transaction, name, targetRowPkey, {
+          preparedJob,
           userId: prostgles.getExecution()?.user?.id,
           reason: job ? "rerun" : "trigger",
           params: job?.params,
         });
-        if (!targetRow) throw new Error("Job row is unavailable");
+        if (enqueued.jobId !== jobId) {
+          if (options.run || enqueued.jobId !== job?.id) {
+            throw new Error(
+              `Cannot rerun "${name}" while the previous run or its follow-ups are active`,
+            );
+          }
+          return { jobId: enqueued.jobId };
+        }
+        if (!enqueued.targetRow) {
+          throw new Error("Job row is unavailable");
+        }
         return { jobId };
       });
     },

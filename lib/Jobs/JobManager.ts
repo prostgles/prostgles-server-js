@@ -1,12 +1,12 @@
 import type { Prostgles } from "../Prostgles";
-import type { Jobs } from "./JobTypes";
+import type { JobRecord, Jobs } from "./JobTypes";
 import { createJobsAPI } from "./createJobsAPI";
 import { runJob } from "./runJob";
 import { jobError } from "./jobUtils";
 import { getJobTableHandler } from "./getJobTableHandler";
 import { claimJob } from "./claimJob";
 import { enqueueSchedules, type JobSchedule } from "./enqueueSchedules";
-import { getJobTableName, validateJobDefinitions } from "./getJobDefinition";
+import { getJobTableName, validateJobDefinitions, type DependentJobs } from "./getJobDefinition";
 import { validateJobControlBindings } from "./getJobControlBinding";
 import { getJobRetention, type JobRetentionPolicy } from "./getJobRetention";
 import { pruneJobs } from "./pruneJobs";
@@ -29,16 +29,25 @@ export class JobManager {
   private ticking?: Promise<void>;
   private readonly running = new Map<AbortController, Promise<void>>();
   private schedules: JobSchedule[] = [];
+  private dependents = new Map<string, DependentJobs>();
   private pendingChildOffset = 0;
   private retention: JobRetentionPolicy[] = [];
   private nextRetentionCleanup = 0;
 
   readonly api: Jobs;
 
+  isTreeRoot = (name: string) => !!this.dependents.get(name)?.afterTreeJobs.length;
+
+  getDependentJobs = (parent: Pick<JobRecord, "job_name" | "target_table">) => {
+    const children = this.dependents.get(parent.job_name);
+    return children?.table === parent.target_table ? children : undefined;
+  };
+
   validate = async () => {
-    const schedules = await validateJobDefinitions(this.prostgles);
+    const { schedules, dependents } = await validateJobDefinitions(this.prostgles);
     validateJobControlBindings(this.prostgles.opts);
     this.retention = await getJobRetention(this.prostgles);
+    this.dependents = dependents;
     this.schedules = schedules;
     this.nextRetentionCleanup = 0;
   };

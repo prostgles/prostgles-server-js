@@ -52,7 +52,7 @@ export const testJobRetention = async (parentDb: DB) => {
       instances.push(result);
       const db = prostgles.db!;
       const enqueueWithFreshSchedules = async () =>
-        enqueueSchedules(prostgles, await validateJobDefinitions(prostgles));
+        enqueueSchedules(prostgles, (await validateJobDefinitions(prostgles)).schedules);
       const insertRun = async (
         status: JobStatus,
         age: string,
@@ -212,7 +212,7 @@ export const testJobRetention = async (parentDb: DB) => {
         assert.equal(await result.jobs.get(jobId), undefined);
       });
 
-      await context.test("manual jobs prune completed starts", async () => {
+      await context.test("manual jobs preserve links to unfinished descendants", async () => {
         const manual = defineJob({
           trigger: { type: "manual" },
           retention: "forever",
@@ -226,7 +226,18 @@ export const testJobRetention = async (parentDb: DB) => {
           await eventually(async () => (await result.jobs.get(jobId))?.status === "succeeded");
           await prostgles.jobs.stop();
           manual.retention = { succeeded: { maxCount: 0 } };
-          await pruneJobs(prostgles, await getJobRetention(prostgles));
+          const parentId = await insertRun("succeeded", "1 hour", "other", "records");
+          const childId = await insertRun("pending", "0 days");
+          await db.none(
+            `UPDATE retention_queue SET parent_job_id = \${parentId} WHERE id = \${jobId};
+             UPDATE retention_queue SET parent_job_id = \${jobId} WHERE id = \${childId}`,
+            { parentId, jobId, childId },
+          );
+          const policies = await getJobRetention(prostgles);
+          await pruneJobs(prostgles, policies);
+          assert(await result.jobs.get(jobId));
+          await result.jobs.cancel(childId);
+          await pruneJobs(prostgles, policies);
           assert.equal(await result.jobs.get(jobId), undefined);
         } finally {
           await prostgles.jobs.stop();
@@ -316,7 +327,7 @@ export const testJobRetention = async (parentDb: DB) => {
             "parseCronSchedule",
             () => () => occurrence,
           );
-          const schedules = await validateJobDefinitions(prostgles);
+          const { schedules } = await validateJobDefinitions(prostgles);
           await enqueueSchedules(prostgles, schedules);
           await enqueueSchedules(prostgles, schedules);
           assert.equal(parse.mock.callCount(), schedules.length);
@@ -346,7 +357,7 @@ export const testJobRetention = async (parentDb: DB) => {
           testContext.mock.method(cronSchedule, "parseCronSchedule", (trigger: ScheduleTrigger) =>
             trigger === retained.trigger ? () => occurrence : parseCronSchedule(trigger),
           );
-          const schedules = await validateJobDefinitions(prostgles);
+          const { schedules } = await validateJobDefinitions(prostgles);
           const policies = await getJobRetention(prostgles);
           const getJobParams = jobParams.getJobParams;
           testContext.mock.method(

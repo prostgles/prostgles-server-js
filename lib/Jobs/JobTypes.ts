@@ -55,9 +55,19 @@ export type RowTrigger<S, T extends JobTableName<S>> = {
    * The child inherits the parent's execution user and checks `when` against the current row.
    * Writing `jobIdColumn` runs table hooks but skips automatic job triggers. Enqueue errors
    * are recorded on the child when possible. Siblings proceed independently.
-   * Manual starts do not require a previous run of a listed job.
+   * Workers leave unknown children queued for another worker. Drain pending starts
+   * before retiring the last worker for a child. Manual starts need no previous run.
    */
   afterJobs?: readonly string[];
+  /**
+   * Start once on the named job's row after it succeeds and all its descendants settle.
+   * Failed and cancelled descendants count as settled. Pending retries and dependencies
+   * awaiting dispatch keep the tree open. Each attempt of the named job waits for its
+   * outstanding descendants, including those from earlier failed or cancelled runs.
+   * A tree cannot start its root job again, even for a different row, or queue
+   * a nested start behind another active tree. These starts throw to prevent deadlocks.
+   */
+  afterJobTree?: string;
   /** Columns to watch on updates. At least one listed value must change. */
   columns?: (keyof JobRow<S, T> & string)[];
   /**
@@ -150,6 +160,8 @@ export type JobContext<
   fail: (reason: string) => never;
 };
 
+type SharedJobConflictPolicy = "queue" | "replace" | "skip";
+
 /** Defines when a job runs, which inputs it accepts and how each attempt executes. */
 export type JobDefinition<
   S = void,
@@ -160,6 +172,7 @@ export type JobDefinition<
   (T extends JobTableName<S> ? { trigger: RowTrigger<S, T>; retention?: never }
   : {
       trigger: ScheduleTrigger | ManualTrigger;
+      onConflict?: SharedJobConflictPolicy;
       /**
        * History policy for manual and scheduled jobs. Cleanup preserves the current
        * scheduling minute to prevent duplicate runs.
@@ -309,9 +322,13 @@ type JobDefinitionOptions<
   timeoutMs?: number;
   /**
    * How to handle an active run with the same job name and, for row jobs, primary key.
-   * Queue by default, request cancellation with `"replace"`, or reuse the active run with `"skip"`.
+   * Queue by default, request cancellation with `"replace"`, or reuse the active run with
+   * `"skip"`. Within an afterJobTree, a nested start can only reuse its own child.
+   * Row jobs can also use `"reject"` to throw immediately on a conflict.
+   * A successful run stays active for conflict handling until its afterJobTree follow-ups
+   * settle. Queued replacements wait for those follow-ups too.
    */
-  onConflict?: "queue" | "replace" | "skip";
+  onConflict?: SharedJobConflictPolicy | "reject";
   /** Maximum parallel runs across workers. Defaults to 1. Same-key runs are serialized. */
   concurrency?: number;
   /** Executes one attempt. Successful JSON results are stored in `output`. */

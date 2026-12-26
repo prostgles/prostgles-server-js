@@ -215,18 +215,7 @@ export const runJob = async (
       !failure ? "succeeded"
       : retry ? "pending"
       : "failed";
-    const childJobs =
-      status === "succeeded" && job.target_table ?
-        Object.entries(prostgles.opts.jobs?.definitions ?? {}).flatMap(([name, { trigger }]) =>
-          (
-            trigger.type === "row" &&
-            trigger.table === job.target_table &&
-            trigger.afterJobs?.includes(job.job_name)
-          ) ?
-            [name]
-          : [],
-        )
-      : [];
+    const dependents = status === "succeeded" ? prostgles.jobs.getDependentJobs(job) : undefined;
     const finishedJob = await db.oneOrNone<Pick<JobRecord, "status">>(
       `
     UPDATE ${tableSQL} 
@@ -235,6 +224,7 @@ export const runJob = async (
       error = \${error:json}, 
       output = CASE WHEN NOT cancel_requested AND \${status} = 'succeeded' THEN \${output:json}::jsonb END,
       child_jobs = CASE WHEN NOT cancel_requested THEN \${childJobs}::text[] END,
+      after_tree_jobs = CASE WHEN NOT cancel_requested THEN \${afterTreeJobs}::text[] END,
       lease_token = NULL, 
       locked_until = NULL,
       run_at = clock_timestamp() + \${delayMs} * interval '1 millisecond',
@@ -248,7 +238,8 @@ export const runJob = async (
         output,
         error: failure ? jobError(failure.error) : null,
         delayMs,
-        childJobs: childJobs.length ? childJobs : null,
+        childJobs: dependents?.childJobs.length ? dependents.childJobs : null,
+        afterTreeJobs: dependents?.afterTreeJobs.length ? dependents.afterTreeJobs : null,
       },
     );
     if (finishedJob?.status === "failed" && failure) {

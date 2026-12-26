@@ -1,5 +1,6 @@
 import { stableStringify } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
+import { hasUnsettledDescendantsSQL } from "./advanceJobTrees";
 import type { JobRetentionPolicy } from "./getJobRetention";
 import { jobError } from "./jobUtils";
 
@@ -28,8 +29,9 @@ export const pruneJobs = async (prostgles: Prostgles, policies: JobRetentionPoli
             OFFSET \${maxCount}::bigint LIMIT 1
           ), expired AS (
             SELECT id
-            FROM ${tableSQL}
+            FROM ${tableSQL} parent
             WHERE ${jobStatusCondition}
+              AND (parent_job_id IS NULL OR NOT ${hasUnsettledDescendantsSQL(tableSQL)})
               AND (occurrence IS NULL OR occurrence < date_trunc('minute', statement_timestamp()))
               AND (
                 finished_at < statement_timestamp() - \${maxAge}::interval
