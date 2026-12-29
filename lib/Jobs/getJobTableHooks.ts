@@ -5,6 +5,7 @@ import type { Prostgles } from "../Prostgles";
 import type { AfterEachTsTrigger } from "../PublishParser/publishTypesAndUtils";
 import type { TableHooks } from "../TableHooks/TableHooks";
 import { enqueueJob } from "./enqueueJob";
+import { resolveRowTrigger } from "./getJobDefinition";
 import type { JobRecord } from "./JobTypes";
 import { getJobPrimaryKeyNames, matchesJobTriggerCondition } from "./jobUtils";
 
@@ -19,11 +20,19 @@ export const getJobTableHooks = (
     ([firstName], [secondName]) => secondName.localeCompare(firstName),
   );
   for (const [name, { trigger }] of definitions) {
-    if (trigger.type !== "row" || !trigger.on.length) continue;
+    if (trigger.type !== "row" || (!trigger.on?.insert && !trigger.on?.update)) {
+      continue;
+    }
+    const { insert, update } = trigger.on;
+    let resolved: ReturnType<typeof resolveRowTrigger> | undefined;
     const hook = {
       ...getJobHook(name),
-      commands: Object.fromEntries(trigger.on.map((command) => [command, 1 as const])),
-      changedFields: trigger.columns,
+      commands: { insert: insert ? 1 : undefined, update: update ? 1 : undefined },
+      /* Hooks are built before tableConfig and onMount finish creating columns. */
+      get changedFields() {
+        resolved ??= resolveRowTrigger(prostgles, name, trigger);
+        return resolved.changedFields;
+      },
       validate: async ({ row, dbx, localParams }) => {
         if (localParams?.skipJobTriggers) return;
         const table = dbx[trigger.table];

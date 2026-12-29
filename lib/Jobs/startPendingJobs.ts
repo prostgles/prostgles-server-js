@@ -88,7 +88,7 @@ export const startPendingJobs = async (
             await runTableHook(table, [primaryKey], () =>
               enqueueJob(prostgles, { dbx, t }, childJobName, primaryKey, {
                 userId,
-                isAfterJobsLink: true,
+                dependencyParent: parent,
               }),
             );
           }),
@@ -171,6 +171,7 @@ const lockTargetRow = async (
 
 const parentFields = [
   "id",
+  "parent_job_id",
   "job_name",
   "target_table",
   "target_row_pkey",

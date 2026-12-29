@@ -1,5 +1,6 @@
+import { isEqual, type CommonSelect } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
-import type { RuntimeJobDefinition } from "./JobTypes";
+import type { RowTrigger, RuntimeJobDefinition } from "./JobTypes";
 import { parseCronSchedule } from "./cronSchedule";
 import type { JobSchedule } from "./enqueueSchedules";
 import { getJobParams } from "./getJobParams";
@@ -41,17 +42,7 @@ export const validateJobDefinitions = async (prostgles: Prostgles) => {
       throw new Error(`Invalid job definition: ${name}`);
     }
     if (trigger.type === "row") {
-      const table = prostgles.dboBuilder.tables.find((t) => t.name === trigger.table);
-      if (
-        !table ||
-        table.is_view ||
-        !table.columns.some((c) => c.is_pkey) ||
-        trigger.columns?.some((column) => !table.columns.some((c) => c.name === column))
-      ) {
-        throw new Error(
-          `Invalid row trigger for ${name}: expected a table with a primary key and valid columns`,
-        );
-      }
+      const { table } = resolveRowTrigger(prostgles, name, trigger);
       if (
         trigger.jobIdColumn !== undefined &&
         !table.columns.some((c) => c.name === trigger.jobIdColumn && !c.is_pkey)
@@ -61,11 +52,7 @@ export const validateJobDefinitions = async (prostgles: Prostgles) => {
         );
       }
       if (trigger.when) {
-        const tableHandler = prostgles.dboBuilder.dboMap.get(table.name);
-        if (!tableHandler) {
-          throw new Error(`Job source table not found: ${table.name}`);
-        }
-        await tableHandler.find(trigger.when, { select: "", limit: 0 });
+        await table.find(trigger.when, { select: "", limit: 0 });
       }
     } else if (trigger.type === "schedule") {
       if (runAs === "user") {
@@ -85,30 +72,40 @@ export const validateJobDefinitions = async (prostgles: Prostgles) => {
 const maxInt32 = 2_147_483_647;
 const isPositiveInteger = (value: number) => Number.isSafeInteger(value) && value > 0;
 
+export const resolveRowTrigger = (
+  prostgles: Prostgles,
+  name: string,
+  trigger: RowTrigger<void, string>,
+) => {
+  const table = prostgles.dboBuilder.dboMap.get(trigger.table);
+  if (!table || table.isView || !table.columns.some((column) => column.is_pkey)) {
+    throw new Error(`Invalid row trigger for ${name}: expected a table with a primary key`);
+  }
+  const update = trigger.on?.update;
+  if (update === undefined || update === true) {
+    return { table, changedFields: undefined };
+  }
+  try {
+    const fields = isEqual(update, { "*": 1 } satisfies CommonSelect) ? "*" : update;
+    return { table, changedFields: table.parseFieldFilter(fields) };
+  } catch (error) {
+    throw new Error(`Invalid on.update for ${name}: ${String(error)}`, { cause: error });
+  }
+};
+
 const getDependentsByParent = (
   definitions: NonNullable<Prostgles["opts"]["jobs"]>["definitions"],
 ) => {
   const dependents = new Map<string, DependentJobs>();
   for (const [name, { trigger }] of Object.entries(definitions)) {
-    if (trigger.type !== "row") {
+    if (trigger.type !== "row" || !trigger.on?.after) {
       continue;
     }
-    const { afterJobs = [], afterJobTree } = trigger;
-    const parents = new Set(afterJobs);
-    if (afterJobTree !== undefined) {
-      if (parents.has(afterJobTree)) {
-        throw new Error(
-          `Job ${name} cannot use both afterJobs and afterJobTree for ${afterJobTree}`,
-        );
-      }
-      parents.add(afterJobTree);
-    }
-    for (const parentName of parents) {
+    for (const [parentName, timing] of Object.entries(trigger.on.after)) {
       const parent = definitions[parentName]?.trigger;
       if (parent?.type !== "row" || parent.table !== trigger.table) {
-        const dependency = parentName === afterJobTree ? "afterJobTree" : "afterJobs";
         throw new Error(
-          `Job ${name}: ${dependency} requires a row job on ${trigger.table}, got ${parentName}`,
+          `Job ${name}: on.after requires a row job on ${trigger.table}, got ${parentName}`,
         );
       }
       const children: DependentJobs = dependents.get(parentName) ?? {
@@ -116,8 +113,8 @@ const getDependentsByParent = (
         childJobs: [],
         afterTreeJobs: [],
       };
-      const queue = parentName === afterJobTree ? children.afterTreeJobs : children.childJobs;
-      queue.push(name);
+      const queues = { success: children.childJobs, treeSettled: children.afterTreeJobs };
+      queues[timing].push(name);
       dependents.set(parentName, children);
     }
   }
@@ -130,7 +127,7 @@ const getDependentsByParent = (
       return;
     }
     if (visiting.has(name)) {
-      throw new Error(`afterJobs/afterJobTree cycle at job ${name}`);
+      throw new Error(`on.after cycle at job ${name}`);
     }
     visiting.add(name);
     children.childJobs.forEach(visit);

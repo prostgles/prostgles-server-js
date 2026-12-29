@@ -3,6 +3,7 @@ import type {
   AnyObject,
   AtLeastOne,
   DBSchema,
+  FieldFilter,
   FullFilter,
   JobControlOperation,
   JobStatus,
@@ -48,28 +49,30 @@ export type ParamsOutput<P extends ParamsSchema> = {
 export type RowTrigger<S, T extends JobTableName<S>> = {
   type: "row";
   table: T;
-  /** Row mutations that start this job. Use an empty array to disable mutation triggers. */
-  on: ("insert" | "update")[];
-  /**
-   * Jobs on this table whose success queues a start for the same row. Cycles are rejected.
-   * The child inherits the parent's execution user and checks `when` against the current row.
-   * Writing `jobIdColumn` runs table hooks but skips automatic job triggers. Enqueue errors
-   * are recorded on the child when possible. Siblings proceed independently.
-   * Workers leave unknown children queued for another worker. Drain pending starts
-   * before retiring the last worker for a child. Manual starts need no previous run.
-   */
-  afterJobs?: readonly string[];
-  /**
-   * Start once on the named job's row after it succeeds and all its descendants settle.
-   * Failed and cancelled descendants count as settled. Pending retries and dependencies
-   * awaiting dispatch keep the tree open. Each attempt of the named job waits for its
-   * outstanding descendants, including those from earlier failed or cancelled runs.
-   * A tree cannot start its root job again, even for a different row, or queue
-   * a nested start behind another active tree. These starts throw to prevent deadlocks.
-   */
-  afterJobTree?: string;
-  /** Columns to watch on updates. At least one listed value must change. */
-  columns?: (keyof JobRow<S, T> & string)[];
+  /** Any configured event can start this job. Omit `on` for explicit starts only. */
+  on?: {
+    insert?: true;
+    /**
+     * `true` matches every update, including unchanged values. A field filter requires
+     * at least one selected value to change. Use `"*"` to watch all columns.
+     */
+    update?: true | FieldFilter<JobRow<S, T>>;
+    /**
+     * Each successful run of a named job on this row queues a start. Use `"success"`
+     * to start immediately or `"treeSettled"` to wait for all descendants to settle.
+     * Failed and cancelled descendants count as settled. Pending retries and dependencies
+     * awaiting dispatch keep the tree open, including those from earlier attempts.
+     * Shared follow-ups of top-level jobs queue by default until the preceding tree settles.
+     * Other nested starts cannot queue behind an active tree or restart their own root job.
+     *
+     * The child inherits the parent's execution user and checks `when` against the current row.
+     * Writing `jobIdColumn` runs table hooks but skips automatic job triggers. Enqueue errors
+     * are recorded on the child when possible. Siblings proceed independently.
+     * Workers leave unknown children queued for another worker. Drain pending starts
+     * before retiring the last worker for a child. Cycles are rejected.
+     */
+    after?: Record<string, "success" | "treeSettled">;
+  };
   /**
    * Column that stores the latest job ID, including reruns. It must already exist and be
    * outside the primary key. The write runs table hooks in the enqueue transaction.
@@ -126,6 +129,8 @@ export type JobContext<
   params: ParamsOutput<P>;
   /** Table handlers with the permissions selected by `runAs`. */
   dbo: DBHandlerServer<S>;
+  /** Jobs started during this attempt are children of the current run. */
+  jobs: Jobs;
   /** Execution user, if any. System jobs retain their caller even with unrestricted `dbo`. */
   user: SessionUser["user"] | undefined;
   /** Application dependencies returned by `createContext`. */
@@ -180,7 +185,7 @@ export type JobDefinition<
       retention: JobRetention;
     });
 
-/** Job definitions keyed by the names used in `jobs.start` and `afterJobs`. */
+/** Job definitions keyed by the names used in `jobs.start` and `on.after`. */
 export type JobsConfig<S = void, Context = undefined> = Record<
   string,
   (
@@ -323,9 +328,9 @@ type JobDefinitionOptions<
   /**
    * How to handle an active run with the same job name and, for row jobs, primary key.
    * Queue by default, request cancellation with `"replace"`, or reuse the active run with
-   * `"skip"`. Within an afterJobTree, a nested start can only reuse its own child.
+   * `"skip"`. Within a job tree, a nested start can only reuse its own child.
    * Row jobs can also use `"reject"` to throw immediately on a conflict.
-   * A successful run stays active for conflict handling until its afterJobTree follow-ups
+   * A successful run stays active for conflict handling until its `"treeSettled"` follow-ups
    * settle. Queued replacements wait for those follow-ups too.
    */
   onConflict?: SharedJobConflictPolicy | "reject";

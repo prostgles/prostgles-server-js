@@ -116,8 +116,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         trigger: {
           type: "row",
           table,
-          on: ["insert", "update"],
-          columns: ["revision"],
+          on: { insert: true, update: ["revision"] },
           jobIdColumn: "job_id",
           when: { enabled: true },
         },
@@ -471,7 +470,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             trigger: {
               type: "row",
               table: "job_validation_target",
-              on: ["insert"],
+              on: { insert: true, update: { "*": 1 } },
               jobIdColumn: "job_id",
               when: { id: { $gt: 0 } },
             },
@@ -815,10 +814,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           assert.equal(contextsCreated, 2);
           const definition = prgl.opts.jobs!.definitions.process!;
           const trigger = definition.trigger;
-          assert(trigger.type === "row");
+          assert(trigger.type === "row" && trigger.on);
+          trigger.on.update = { missing: 0 };
+          await assert.rejects(prgl.refreshDBO(), /Invalid on\.update for process.*missing/s);
+          delete trigger.on.update;
           const configuredJobs = prgl.opts.jobs!.definitions;
           configuredJobs.otherTable = {
-            trigger: { type: "row", table: "job_validation_setup", on: [] },
+            trigger: { type: "row", table: "job_validation_setup" },
             run: () => Promise.resolve(),
           };
           configuredJobs.manual = {
@@ -826,21 +828,19 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             retention: "forever",
             run: () => Promise.resolve(),
           };
-          for (const parentName of ["missing", "otherTable", "manual", "process"]) {
-            trigger.afterJobs = [parentName];
-            await assert.rejects(prgl.refreshDBO(), /afterJobs/);
-            delete trigger.afterJobs;
-            trigger.afterJobTree = parentName;
-            await assert.rejects(prgl.refreshDBO(), /afterJobTree/);
-            delete trigger.afterJobTree;
+          for (const parentName of ["missing", "otherTable", "manual"]) {
+            trigger.on.after = { [parentName]: "success" };
+            await assert.rejects(prgl.refreshDBO(), /on\.after/);
           }
+          trigger.on.after = { process: "success" };
+          await assert.rejects(prgl.refreshDBO(), /cycle/);
           configuredJobs.followUp = {
-            trigger: { type: "row", table: trigger.table, on: [], afterJobs: ["process"] },
+            trigger: { type: "row", table: trigger.table, on: { after: { process: "success" } } },
             run: async () => {},
           };
-          trigger.afterJobTree = "followUp";
+          trigger.on.after = { followUp: "treeSettled" };
           await assert.rejects(prgl.refreshDBO(), /cycle/);
-          delete trigger.afterJobTree;
+          delete trigger.on.after;
           delete configuredJobs.followUp;
           delete configuredJobs.otherTable;
           delete configuredJobs.manual;
@@ -923,7 +923,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const invalidTrigger: RowTrigger<JobSchema, "records"> = {
           type: "row",
           table: "records",
-          on: ["insert"],
+          /* @ts-expect-error update filters only accept columns of the trigger table */
+          on: { update: { name: 0 } },
           // @ts-expect-error unknown job ID column
           jobIdColumn: "missing",
         };
@@ -932,8 +933,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             trigger: {
               type: "row",
               table: "records",
-              on: ["insert"],
-              columns: ["revision"],
+              on: { insert: true, update: ["revision"] },
               jobIdColumn: "job_id",
             },
             params: {
@@ -1154,33 +1154,57 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await status(job.id, "succeeded");
           await instance!.db[table].update({ id: row.id }, { revision: 1, note: "metadata" });
           assert.equal((await records()).length, 1);
+          /* Keep the changed primary key outside the serial sequence used by later inserts. */
+          const changedKey = { id: -row.id };
           const returned = await instance!.db[table].update(
             { id: row.id },
-            { id: row.id + 100, revision: 2 },
+            { ...changedKey, revision: 2 },
             { returning: { job_id: 1, linkedJob: { $upper: ["job_id"] } }, multi: false },
           );
           const updated = (await records())[1]!;
           assert.deepEqual(returned, { job_id: updated.id, linkedJob: updated.id.toUpperCase() });
-          assert.deepEqual(updated.target_row_pkey, { id: row.id + 100 });
-          assert.equal(
-            (await instance!.db[table].findOne({ id: row.id + 100 }))!.job_id,
-            updated.id,
-          );
+          assert.deepEqual(updated.target_row_pkey, changedKey);
+          assert.equal((await instance!.db[table].findOne(changedKey))!.job_id, updated.id);
           await status(updated.id, "succeeded");
-          await instance!.db[table].updateBatch([[{ id: row.id + 100 }, { revision: 3 }]]);
+          await instance!.db[table].updateBatch([[changedKey, { revision: 3 }]]);
           assert.equal((await records()).length, 3);
           await status((await records())[2]!.id, "succeeded");
         },
       );
+      await t.test("on.update distinguishes every update from changed fields", async (t) => {
+        const watch = (on: RowTrigger<JobTestSchema, typeof table>["on"]) =>
+          defineJob({ trigger: { type: "row", table, on }, run: async () => {} });
+        const watchers = {
+          always: watch({ update: true }),
+          changed: watch({ update: "*" }),
+          exceptNote: watch({ update: { note: 0 } }),
+          noteOnly: watch({ update: { note: 1 } }),
+        };
+        const { runNext } = await setupJobTree(t, watchers);
+        const check = async (changes: Partial<JobTestRow>, expected: (keyof typeof watchers)[]) => {
+          const { row } = await insert({ enabled: false });
+          await instance!.db.records.update({ id: row.id }, changes);
+          const jobs = await records("target_row_pkey = ${target:json}", {
+            target: { id: row.id },
+          });
+          assert.deepEqual(jobs.map((job) => job.job_name).sort(), expected);
+          for (const name of expected) {
+            await runNext(name);
+          }
+        };
+        await check({ revision: 1 }, ["always"]);
+        await check({ note: "edited" }, ["always", "changed", "noteOnly"]);
+        await check({ revision: 2 }, ["always", "changed", "exceptNote"]);
+      });
       await t.test(
         "conflict updates and upsert respect row job commands and changed columns",
         async () => {
           const trigger = definitions.process!.trigger;
-          if (trigger.type !== "row") throw new Error("Expected a row trigger");
+          assert(trigger.type === "row" && trigger.table === table && trigger.on);
           const originalOn = trigger.on;
           try {
             for (const command of ["insert", "update"] as const) {
-              trigger.on = [command];
+              trigger.on = command === "insert" ? { insert: true } : { update: originalOn.update };
               await instance!.update(
                 {
                   jobs: { tableName: queueName, definitions },
@@ -1461,9 +1485,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         async () => {
           const trigger = definitions.process!.trigger;
           assert(trigger.type === "row");
-          const columns = trigger.columns;
-          delete trigger.columns;
+          const originalOn = trigger.on;
+          trigger.on = { ...originalOn, update: true };
           try {
+            await instance!.update({ jobs: options.jobs }, true);
             const { row, job } = await insert();
             await status(job.id, "succeeded");
             const rerun = await instance!.jobs.rerun(job.id);
@@ -1478,7 +1503,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             );
             assert.equal((await instance!.db[table].findOne({ id: row.id }))!.job_id, rerun.jobId);
           } finally {
-            trigger.columns = columns;
+            trigger.on = originalOn;
+            await instance!.update({ jobs: options.jobs }, true);
           }
         },
       );
@@ -2580,15 +2606,15 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         async () => {
           const trigger = definitions.process!.trigger;
           if (trigger.type !== "row") throw new Error("Expected a row trigger");
-          const originalColumns = trigger.columns;
+          const originalOn = trigger.on;
           const beforeLinks: string[] = [];
           const afterLinks: string[] = [];
           const afterAllLinks: string[] = [];
           const committedLinks: string[] = [];
           let rejectLink = false;
-          trigger.columns = undefined;
+          trigger.on = { ...originalOn, update: true };
           definitions.observeLink = defineJob({
-            trigger: { type: "row", table, on: ["update"], columns: ["job_id"] },
+            trigger: { type: "row", table, on: { update: ["job_id"] } },
             run: async () => {},
           });
           try {
@@ -2682,7 +2708,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal(await instance!.db[table].count({ note: "rejected by link hook" }), 0);
             assert.equal((await records()).length, beforeRejection);
           } finally {
-            trigger.columns = originalColumns;
+            trigger.on = originalOn;
             delete definitions.observeLink;
             await instance!.update(
               {
@@ -3173,9 +3199,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test(
-        "afterJobs starts eligible children on the same row after either parent succeeds",
+        "on.after starts eligible children on the same row after either parent succeeds",
         async () => {
-          const rowTrigger = { type: "row", table, on: [] } satisfies RowTrigger<
+          const rowTrigger = { type: "row", table } satisfies RowTrigger<
             JobTestSchema,
             typeof table
           >;
@@ -3183,7 +3209,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           definitions.process!.retry = { maxAttempts: 2, delayMs: 0 };
           definitions.alternate = defineJob({ trigger: rowTrigger, run: () => Promise.resolve() });
           definitions.child = defineJob({
-            trigger: { ...rowTrigger, afterJobs: ["process", "alternate"], when: { revision: 2 } },
+            trigger: {
+              ...rowTrigger,
+              on: { after: { process: "success", alternate: "success" } },
+              when: { revision: 2 },
+            },
             run: ({ row }) => Promise.resolve(row.id),
           });
           const children = () => records("job_name = 'child'");
@@ -3215,7 +3245,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
 
             /* Fill a poll batch on one locked row while two workers deliver jobs on another row. */
             const sibling = defineJob({
-              trigger: { ...rowTrigger, afterJobs: ["process"], when: { enabled: false } },
+              trigger: {
+                ...rowTrigger,
+                on: { after: { process: "success" } },
+                when: { enabled: false },
+              },
               run: async () => {},
             });
             const siblings = Array.from(
@@ -3270,9 +3304,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test(
-        "afterJobTree reads completed files together and defers the next import through all follow-ups",
+        "treeSettled reads completed files and defers the next import through all follow-ups",
         async (t) => {
-          const parentTrigger = { type: "row", table: "users", on: [] } satisfies RowTrigger<
+          const parentTrigger = { type: "row", table: "users" } satisfies RowTrigger<
             JobTestSchema,
             "users"
           >;
@@ -3292,11 +3326,14 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               );
             },
           });
-          const followUpTrigger = { ...parentTrigger, afterJobTree: "importRecords" };
+          const followUpTrigger = {
+            ...parentTrigger,
+            on: { after: { importRecords: "treeSettled" } },
+          } satisfies RowTrigger<JobTestSchema, "users">;
           const { worker, runNext, deliver } = await setupJobTree(t, {
             importRecords,
             extract: defineJob({
-              trigger: { type: "row", table, on: ["insert"], when: { enabled: false } },
+              trigger: { type: "row", table, on: { insert: true }, when: { enabled: false } },
               run: ({ row, fail }) => {
                 if (row.mode === "broken") {
                   fail("Invalid document");
@@ -3305,7 +3342,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               },
             }),
             describe: defineJob({
-              trigger: { type: "row", table, on: [], afterJobs: ["extract"] },
+              trigger: { type: "row", table, on: { after: { extract: "success" } } },
               retry: { maxAttempts: 2, delayMs: 0 },
               run: async ({ dbo, row, run }) => {
                 if (row.mode === "retry-description" && run.attempt === 1) {
@@ -3394,12 +3431,12 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test(
-        "afterJobTree rejects conflicts and prevents a follow-up queuing its own ancestor",
+        "treeSettled rejects conflicts and prevents a follow-up queuing its own ancestor",
         async (t) => {
           const processJob = { ...controlDefinitions.process };
           processJob.onConflict = "reject";
           const followUp = defineJob({
-            trigger: { type: "row", table, on: [], afterJobTree: "process" },
+            trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
             run: async ({ dbo, row }) => {
               await dbo.records.update({ id: row.id }, { revision: row.revision + 1 });
             },
@@ -3431,9 +3468,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         },
       );
       await t.test(
-        "afterJobTree rejects cycles across rows and through a control being prepared",
+        "treeSettled rejects cycles across rows and through a control being prepared",
         async (t) => {
-          const trigger = { type: "row", table: "users", on: [] } satisfies RowTrigger<
+          const trigger = { type: "row", table: "users" } satisfies RowTrigger<
             JobTestSchema,
             "users"
           >;
@@ -3452,7 +3489,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               run: async () => {},
             }),
             finish: defineJob({
-              trigger: { ...trigger, afterJobTree: "sync" },
+              trigger: { ...trigger, on: { after: { sync: "treeSettled" } } },
               run: async ({ row }) => {
                 await instance!.jobs.control("prepare", {
                   operation: "startOrRetry",
@@ -3482,11 +3519,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }
         },
       );
-      await t.test("independent job trees cannot queue behind each other", async (t) => {
-        const trigger = { type: "row", table, on: [] } satisfies RowTrigger<
-          JobTestSchema,
-          typeof table
-        >;
+      await t.test("treeSettled serializes shared follow-up trees", async (t) => {
+        const trigger = { type: "row", table } satisfies RowTrigger<JobTestSchema, typeof table>;
         const { row } = await insert({ enabled: false });
         const start = (name: string) => instance!.jobs.start(name, {}, { row: { id: row.id } });
         const root = (otherName: string) =>
@@ -3494,47 +3528,57 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             trigger,
             run: () => assert.rejects(start(otherName), /active tree/),
           });
-        const finish = (afterJobTree: string) =>
-          defineJob({ trigger: { ...trigger, afterJobTree }, run: async () => {} });
-        const { runNext, deliver } = await setupJobTree(t, {
+        const { worker, runNext, deliver } = await setupJobTree(t, {
           first: root("second"),
           second: root("first"),
-          finishFirst: finish("first"),
-          finishSecond: finish("second"),
+          finish: defineJob({
+            trigger: {
+              ...trigger,
+              on: { after: { first: "treeSettled", second: "treeSettled" } },
+            },
+            run: async () => {},
+          }),
+          summary: defineJob({
+            trigger: { ...trigger, on: { after: { finish: "treeSettled" } } },
+            run: async () => {},
+          }),
         });
         const first = await start("first");
         const second = await start("second");
         await runNext("first");
+        assert.deepEqual((await instance!.jobs.get(first.jobId))?.after_tree_jobs, ["finish"]);
         await runNext("second");
         await deliver();
-        assert.equal((await runNext("finishFirst")).parent_job_id, first.jobId);
-        assert.equal((await runNext("finishSecond")).parent_job_id, second.jobId);
-        await deliver();
         for (const { jobId } of [first, second]) {
+          const finish = await runNext("finish");
+          assert.equal(finish.parent_job_id, jobId);
+          await deliver();
+          assert.equal(await claimJob(worker, "finish"), undefined);
+          assert.equal((await runNext("summary")).parent_job_id, finish.id);
+          /* Each tick closes one level, first finish and then its parent. */
+          await deliver();
+          await deliver();
           assert.equal((await instance!.jobs.get(jobId))?.after_tree_jobs, null);
         }
       });
       await t.test(
-        "afterJobTree waits for files and descriptions before automatic retries and explicit reruns",
+        "treeSettled waits for files and descriptions before automatic retries and explicit reruns",
         async (t) => {
-          const trigger = { type: "row", table, on: [] } satisfies RowTrigger<
-            JobTestSchema,
-            typeof table
-          >;
+          const trigger = { type: "row", table } satisfies RowTrigger<JobTestSchema, typeof table>;
           const importFiles = defineJob({
             trigger,
             onConflict: "skip",
             retry: { maxAttempts: 2, delayMs: 0 },
-            run: async ({ row, run, fail }) => {
+            run: async ({ row, run, fail, jobs }) => {
               if (run.reason !== "trigger") {
                 return;
               }
-              await instance!.jobs.start("readFile", {}, { row: { id: row.id } });
+              await jobs.start("readFile", {}, { row: { id: row.id } });
               if (row.mode === "pending") {
                 throw new Error("Retry import");
               }
               if (row.mode === "cancelled") {
-                await instance!.jobs.cancel(run.id);
+                await jobs.cancel(run.id);
                 return;
               }
               fail("Partial import");
@@ -3544,11 +3588,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             importFiles,
             readFile: defineJob({ trigger, run: async () => {} }),
             describeFile: defineJob({
-              trigger: { ...trigger, afterJobs: ["readFile"] },
+              trigger: { ...trigger, on: { after: { readFile: "success" } } },
               run: async () => {},
             }),
             summarize: defineJob({
-              trigger: { ...trigger, afterJobTree: "importFiles" },
+              trigger: { ...trigger, on: { after: { importFiles: "treeSettled" } } },
               run: async () => {},
             }),
           });
@@ -3585,13 +3629,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         async (t) => {
           const { worker, runNext, deliver } = await setupJobTree(t, {
             child: defineJob({
-              trigger: { type: "row", table, on: [], afterJobs: ["process"] },
+              trigger: { type: "row", table, on: { after: { process: "success" } } },
               run: async ({ row }) => {
                 await instance!.jobs.start("process", {}, { row: { id: row.id } });
               },
             }),
             finish: defineJob({
-              trigger: { type: "row", table, on: [], afterJobTree: "process" },
+              trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
               run: async () => {},
             }),
           });
@@ -3615,9 +3659,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           assert.equal((await instance!.jobs.get(job.id))?.after_tree_jobs, null);
         },
       );
-      await t.test("afterJobTree leaves unknown follow-ups queued", async (t) => {
+      await t.test("treeSettled leaves unknown follow-ups queued", async (t) => {
         const followUp = defineJob({
-          trigger: { type: "row", table, on: [], afterJobTree: "process" },
+          trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
           run: async () => {},
         });
         const { worker, runNext, deliver } = await setupJobTree(t, {
@@ -3641,7 +3685,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         await deliver();
         assert.equal((await instance!.jobs.get(job.id))?.after_tree_jobs, null);
       });
-      await t.test("skip reuses another parent's job outside an afterJobTree", async (t) => {
+      await t.test("skip reuses another parent's job outside a job tree", async (t) => {
         const startChild = (jobs = instance!.jobs) =>
           jobs.start("sharedChild", {}, { row: { id: aliceId } });
         const parent = defineJob({
@@ -3650,7 +3694,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           run: async () => [await startChild(), await startChild()],
         });
         const sharedChild = defineJob({
-          trigger: { type: "row", table: "users", on: [] },
+          trigger: { type: "row", table: "users" },
           onConflict: "skip",
           run: async () => {},
         });
@@ -3658,7 +3702,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           parent,
           sharedChild,
           importFiles: defineJob({
-            trigger: { type: "row", table: "users", on: [] },
+            trigger: { type: "row", table: "users" },
             run: async () => {
               await assert.rejects(startChild(), /different parent/i);
               /* A control's preparation runs before its job has a database row. */
@@ -3675,7 +3719,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           summary: defineJob({
-            trigger: { type: "row", table: "users", on: [], afterJobTree: "importFiles" },
+            trigger: { type: "row", table: "users", on: { after: { importFiles: "treeSettled" } } },
             run: async () => {},
           }),
         });
@@ -3698,11 +3742,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         assert.equal((await runNext("summary")).parent_job_id, root.id);
         await deliver();
       });
-      await t.test("afterJobs and linked writes inherit the user and initiator", async () => {
+      await t.test("on.after and linked writes inherit the user and initiator", async () => {
         const { row: source } = await insert({ enabled: false, owner: bobId });
         const { row: related } = await insert({ enabled: false, owner: bobId });
         const parent = defineJob({
-          trigger: { type: "row", table, on: [] },
+          trigger: { type: "row", table },
           runAs: { userId: bobId },
           run: async () => {},
         });
@@ -3711,10 +3755,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           trigger: {
             type: "row",
             table,
-            afterJobs: ["parent"],
+            on: { update: ["revision"], after: { parent: "success" } },
             jobIdColumn: "job_id",
-            on: ["update"],
-            columns: ["revision"],
           },
           run: ({ row }) => Promise.resolve(row.id),
         });
@@ -3763,7 +3805,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         }
       });
       await t.test(
-        "afterJobs resumes pending starts on a replacement worker and a rejected child leaves siblings running",
+        "on.after resumes on a replacement worker and a rejected child leaves siblings running",
         async () => {
           const { row } = await insert({ enabled: false });
           let parentRuns = 0;
@@ -3772,16 +3814,14 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const childTrigger = {
             type: "row",
             table,
-            on: [],
-            /* Repeated parent names must still queue each sibling once, in declaration order. */
-            afterJobs: ["parent", "parent"],
+            on: { after: { parent: "success" } },
           } satisfies RowTrigger<JobTestSchema, typeof table>;
           const jobs = {
             tableName: queueName,
             definitions: {
               ...definitions,
               parent: defineJob({
-                trigger: { type: "row", table, on: ["update"] },
+                trigger: { type: "row", table, on: { update: true } },
                 retry: { maxAttempts: 2 },
                 run: () => {
                   parentRuns++;
@@ -3803,7 +3843,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 run: async () => {},
               }),
               observer: defineJob({
-                trigger: { type: "row", table, on: ["update"], columns: ["job_id"] },
+                trigger: { type: "row", table, on: { update: ["job_id"] } },
                 run: async () => {},
               }),
             },
@@ -3918,8 +3958,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const trigger = definitions.process!.trigger;
           assert(trigger.type === "row");
           const originalOn = trigger.on;
-          const originalColumns = trigger.columns;
-          trigger.on = [];
+          delete trigger.on;
           try {
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
             const { row } = await insert();
@@ -3977,7 +4016,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal((await instance!.db.records.findOne({ id: row.id }))!.job_id, jobId);
 
             definitions.unlinked = defineJob({
-              trigger: { type: "row", table, on: [] },
+              trigger: { type: "row", table },
               run: ({ row }) => Promise.resolve({ revision: row.revision }),
             });
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
@@ -4029,8 +4068,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               3,
             );
 
-            trigger.on = originalOn;
-            delete trigger.columns;
+            trigger.on = { ...originalOn, update: true };
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
             const beforeAutomatic = (await records()).length;
             const started = await instance!.jobs.start("process", {}, { row: { id: row.id } });
@@ -4040,7 +4078,6 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             rejectHook = false;
             delete definitions.unlinked;
             trigger.on = originalOn;
-            trigger.columns = originalColumns;
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
           }
         },

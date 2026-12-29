@@ -20,7 +20,7 @@ export const enqueueJob = async (
     userId?: string;
     params?: Record<string, unknown>;
     reason?: "trigger" | "rerun";
-    isAfterJobsLink?: true;
+    dependencyParent?: Pick<JobRecord, "parent_job_id" | "job_name" | "target_table">;
     /** Cron slot timestamp for deduplication; omitted for row-triggered jobs and manual reruns. */
     occurrence?: Date;
   } = {},
@@ -57,7 +57,7 @@ export const enqueueJob = async (
       { [jobIdColumn]: jobId },
       { returning: "*", multi: false },
       undefined,
-      options.isAfterJobsLink ? { skipJobTriggers: true } : undefined,
+      options.dependencyParent ? { skipJobTriggers: true } : undefined,
     );
     return { jobId, targetRow: targetRow || undefined };
   };
@@ -107,7 +107,16 @@ export const enqueueJob = async (
     }
   }
   if (parentJobId && table !== null) {
-    await checkTreeConflict(prostgles, transaction, { parents, name, table, targetRowPkey });
+    /* Top-level follow-ups follow the validated acyclic graph. Let claimJob serialize them.
+     * A nested parent may have been started dynamically by the tree it would wait on. */
+    const { dependencyParent } = options;
+    const canQueueFollowUp =
+      dependencyParent?.parent_job_id === null &&
+      (definition.onConflict ?? "queue") === "queue" &&
+      prostgles.jobs.getDependentJobs(dependencyParent)?.afterTreeJobs.includes(name);
+    if (!canQueueFollowUp) {
+      await checkTreeConflict(prostgles, transaction, { parents, name, table, targetRowPkey });
+    }
   }
   const job = getNewJob({
     name,
@@ -178,7 +187,7 @@ export const getNewJob = ({
     backoff: retry?.backoff ?? "fixed",
   }) satisfies JobInsertRecord;
 
-/** Two independent trees must not queue behind one another, even through a retry. */
+/** Reject nested starts that can make trees wait on each other, even through a retry. */
 const checkTreeConflict = async (
   prostgles: Prostgles,
   transaction: JobTransaction,

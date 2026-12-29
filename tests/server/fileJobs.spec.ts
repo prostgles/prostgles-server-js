@@ -30,7 +30,9 @@ export const testFileJobs = async (db: DB) => {
           database,
         } as unknown as ProstglesInitOptions["dbConnection"],
         transactions: true,
-        onReady: ({ dbo }) => { fileTableHandler = dbo.files; },
+        onReady: ({ dbo }) => {
+          fileTableHandler = dbo.files;
+        },
       });
       await instance.update({
         fileTable: {
@@ -49,7 +51,7 @@ export const testFileJobs = async (db: DB) => {
         jobs: {
           definitions: {
             link: defineJob({
-              trigger: { type: "row", table: "files", on: ["insert"], jobIdColumn: "job_id" },
+              trigger: { type: "row", table: "files", on: { insert: true }, jobIdColumn: "job_id" },
               run: async () => {},
             }),
           },
@@ -147,11 +149,11 @@ export const testFileJobs = async (db: DB) => {
         jobs: {
           definitions: {
             link: defineJob({
-              trigger: { type: "row", table: files, on: ["insert"], jobIdColumn: "job_id" },
+              trigger: { type: "row", table: files, on: { insert: true }, jobIdColumn: "job_id" },
               run: async () => {},
             }),
             ingest: defineJob({
-              trigger: { type: "row", table: `${files}_versions`, on: ["insert"] },
+              trigger: { type: "row", table: `${files}_versions`, on: { insert: true } },
               run: async ({ row, dbo }) => {
                 assert(objects.has(row.storage_key), "Worker ran before storage upload completed");
                 assert(await dbo[files].findOne({ id: row.file_id }), "Worker ran before commit");

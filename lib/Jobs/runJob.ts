@@ -113,6 +113,7 @@ export const runJob = async (
     };
     const jobContext: JobContext<void, string | undefined, ParamsSchema, unknown> = {
       ...context,
+      jobs: prostgles.jobs.api,
       row,
       params: job.params,
       run: { id: job.id, attempt: job.attempts, reason: isRetry ? "retry" : job.reason },
