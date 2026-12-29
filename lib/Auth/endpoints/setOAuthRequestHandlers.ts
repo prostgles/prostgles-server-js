@@ -56,7 +56,7 @@ export function setOAuthRequestHandlers(
     const authPath = `${this.authRoutes.loginWithProvider}/${providerName}`;
     app.get(authPath, passport.authenticate(providerName, authOpts ?? {}));
 
-    app.get(callbackPath, async (req, res: LoginResponseHandler) => {
+    app.get(callbackPath, async (req, res: LoginResponseHandler, next) => {
       try {
         const clientInfo = getClientRequestIPsInfo({ httpReq: req });
 
@@ -87,7 +87,10 @@ export function setOAuthRequestHandlers(
                 ...authInfo,
                 type: "OAuth",
                 provider: providerName as "customOAuth",
-              }).catch((e: any) => {
+              }).catch((e: unknown) => {
+                if (res.headersSent) {
+                  return next(e);
+                }
                 res.status(HTTP_FAIL_CODES.INTERNAL_SERVER_ERROR).json(
                   //@ts-ignore
                   getErrorAsObject(e),

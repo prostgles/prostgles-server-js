@@ -38,7 +38,11 @@ export function setMagicLinkOrOTPRequestHandler(
         if (returnToken) {
           return { success: true, token: response.session.sid };
         }
-        this.setCookieAndGoToReturnURLIfSet(response.session, { req, res });
+        this.setCookieAndGoToReturnURLIfSet(response.session, {
+          req,
+          res,
+          redirectToOriginalUrl: false,
+        });
       },
       {
         dataSource,

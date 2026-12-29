@@ -20,13 +20,23 @@ export function validateSessionAndSetCookie(
       code: sessionErrorCode,
     });
   }
-  return this.setCookieAndGoToReturnURLIfSet(cookie, requestHandler);
+  const { magicLinks, loginWithProvider } = this.authRoutes;
+  const { path } = requestHandler.req;
+  return this.setCookieAndGoToReturnURLIfSet(cookie, {
+    ...requestHandler,
+    redirectToOriginalUrl:
+      !matchesRoute(magicLinks, path) && !matchesRoute(loginWithProvider, path),
+  });
 }
 
 export function setCookieAndGoToReturnURLIfSet(
   this: AuthHandler,
   cookie: { sid: string; expires: number },
-  requestHandler: { req: ExpressReq; res: Pick<Response, "cookie" | "redirect"> },
+  requestHandler: {
+    req: ExpressReq;
+    res: Pick<Response, "cookie" | "redirect">;
+    redirectToOriginalUrl: boolean;
+  },
 ) {
   if (!this.config) {
     throw new Error("AuthHandler config is not set");
@@ -64,17 +74,8 @@ export function setCookieAndGoToReturnURLIfSet(
 
   res.cookie(this.sidKeyName, cookieData, cookieOpts);
   const safeReturnUrl = getSafeReturnUrlFromQuery(req);
-  if (safeReturnUrl) {
-    return res.redirect(safeReturnUrl);
+  if (safeReturnUrl || !requestHandler.redirectToOriginalUrl) {
+    return res.redirect(safeReturnUrl ?? "/");
   }
-  const safeOriginalUrl = getSafeReturnURL(req.originalUrl, AUTH_RETURN_URL_PARAM_NAME);
-  /* Reloading a callback would redeem its single-use code a second time. */
-  if (
-    safeOriginalUrl &&
-    !matchesRoute(this.authRoutes.magicLinks, safeOriginalUrl) &&
-    !matchesRoute(this.authRoutes.loginWithProvider, safeOriginalUrl)
-  ) {
-    return res.redirect(safeOriginalUrl);
-  }
-  return res.redirect("/");
+  return res.redirect(getSafeReturnURL(req.originalUrl, AUTH_RETURN_URL_PARAM_NAME) ?? "/");
 }

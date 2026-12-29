@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import express from "express";
+import type { StrategyOptions as GitHubOptions } from "passport-github2";
 import prostgles, {
   getMagicLinkUrl,
   type InitResult,
@@ -40,12 +41,22 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
       const prefix = operation === "register" || operation === "magic-link" ? basePath : "";
       res.redirect(307, `${prefix}/${operation}`);
     });
-    const http = createServer(app);
+    const http = createServer(express().use("/tenant", app).use(app));
     http.listen(0, "127.0.0.1");
     await once(http, "listening");
     const address = http.address();
     assert(address && typeof address === "object");
     const endpoint = `http://127.0.0.1:${address.port}`;
+    /* Exercise Passport's code exchange against a local provider. */
+    const github = {
+      clientID: "auth-contract-client",
+      clientSecret: "auth-contract-secret",
+      tokenURL: `${endpoint}/github-token`,
+      userProfileURL: `${endpoint}/github-profile`,
+    } satisfies Omit<GitHubOptions, "callbackURL">;
+    app.post("/github-token", (_req, res) => res.json({ access_token: "test-token" }));
+    app.get("/github-profile", (_req, res) => res.json({ id: 1, login: "test" }));
+    const callbackPath = `${basePath}/oauth/github/callback`;
     const socket = io(endpoint, { autoConnect: false });
     const session = {
       sid: "auth-contract-session",
@@ -88,6 +99,7 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
     assert.equal(auth.signupWithEmailAndPassword, register);
     let registrationCalls = 0;
     let loginCalls = 0;
+    let loginLogError: Error | undefined;
     let verificationCalls = 0;
     let registrationResult: unknown = { success: true, code: "email-verification-code-sent" };
     let instance: InitResult | undefined;
@@ -123,6 +135,11 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
         schemaFilter: { auth_contract_test: 1 },
         watchSchema: false,
         onReady: () => {},
+        onLog: (event) => {
+          if (loginLogError && event.type === "auth" && event.command === "login") {
+            throw loginLogError;
+          }
+        },
         publish: {},
         auth: {
           getUser: () => undefined,
@@ -137,15 +154,20 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
             },
             loginWithOAuth: {
               websiteUrl: endpoint,
-              OAuthProviders: {
-                github: { clientID: "auth-contract-client", clientSecret: "auth-contract-secret" },
-              },
-              onProviderLoginStart: () => ({ success: false, code: "provider-issue" }),
+              OAuthProviders: { github },
+              onProviderLoginStart: ({ req }) =>
+                req.query.code ? { success: true } : { success: false, code: "provider-issue" },
             },
             cookieOptions: { secure: false },
-            login: (data) => {
+            login: (data, _dbo, _db, _client, _getMagicLinkUrl, { httpReq, res }) => {
               loginCalls++;
-              if (data.type !== "username") return "provider-issue";
+              if (data.type === "OAuth") {
+                if (httpReq.query.code === "challenge") {
+                  res.cookie("challenge", "pending").redirect("/totp");
+                  return "totp-token-missing";
+                }
+                return { session };
+              }
               if (data.username === "error@example.com") throw new Error("Private login error");
               if (data.password !== "password123") return "invalid-password";
               if (data.username === "totp@example.com") {
@@ -278,16 +300,65 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
         assert.equal(response.headers.get("cache-control"), "no-store");
         const location = response.headers.get("location");
         assert(location);
-        assert.equal(
-          new URL(location).searchParams.get("redirect_uri"),
-          `${endpoint}${basePath}/oauth/github/callback`,
-        );
+        assert.equal(new URL(location).searchParams.get("redirect_uri"), endpoint + callbackPath);
         await response.arrayBuffer();
-        const callbackResponse = await fetch(`${endpoint}${basePath}/oauth/github/callback`);
+        const callbackResponse = await fetch(endpoint + callbackPath);
         assert.equal(callbackResponse.status, 400);
         assert.equal(callbackResponse.headers.get("cache-control"), "no-store");
         assert.deepEqual(await callbackResponse.json(), { success: false, code: "provider-issue" });
       });
+
+      await context.test("OAuth login never reloads the callback as a fallback", async () => {
+        for (const [path, expectedLocation] of [
+          [`${callbackPath}?code=direct`, "/"],
+          [`/tenant${callbackPath}?code=mounted`, "/"],
+          [`${callbackPath.toUpperCase()}?code=uppercase`, "/"],
+          [`${callbackPath}?code=return&returnURL=%2Fjson`, "/json"],
+        ] as const) {
+          const response = await fetch(endpoint + path, { redirect: "manual" });
+          assert.equal(response.status, 302);
+          assert.equal(response.headers.get("location"), expectedLocation);
+          assert.match(
+            response.headers.get("set-cookie") ?? "",
+            /session_id=auth-contract-session/,
+          );
+          await response.arrayBuffer();
+        }
+      });
+
+      await context.test(
+        "OAuth challenge preserves the redirect and forwards logging failures to Express",
+        { timeout: 5000 },
+        async () => {
+          const logError = new Error("Login log failed");
+          const forwardedError = new Promise<void>((resolve) => {
+            const handleError: express.ErrorRequestHandler = (error, _req, _res, next) => {
+              if (error === logError) {
+                return resolve();
+              }
+              next(error);
+            };
+            app.use(handleError);
+          });
+          const checkChallenge = async () => {
+            const response = await fetch(`${endpoint}${callbackPath}?code=challenge`, {
+              redirect: "manual",
+            });
+            assert.equal(response.status, 302);
+            assert.equal(response.headers.get("location"), "/totp");
+            assert.deepEqual(response.headers.getSetCookie(), ["challenge=pending; Path=/"]);
+            await response.arrayBuffer();
+          };
+          loginLogError = logError;
+          try {
+            await checkChallenge();
+            await forwardedError;
+          } finally {
+            loginLogError = undefined;
+          }
+          await checkChallenge();
+        },
+      );
 
       await context.test(
         "registration and email verification retain their distinct results",
@@ -624,6 +695,7 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
             password: "password123",
           });
           assert.equal(response.status, 302);
+          assert.equal(response.headers.get("location"), `${basePath}/login`);
           assert.match(
             response.headers.get("set-cookie") ?? "",
             /session_id=auth-contract-session/,
@@ -643,6 +715,7 @@ const testAuthContractWithBasePath = async (db: DB, authRoutesBasePath: string |
           assert.equal(magicLinkUrl, `${endpoint}${basePath}/magic-link/link-id`);
           for (const path of [
             magicLinkUrl,
+            `/tenant${basePath.toUpperCase()}/magic-link/link-id`,
             `${magicLinkUrl}?returnToken=true`,
             `${basePath}/magic-link?id=link-id&returnURL=%2Fjson`,
             `${basePath}/magic-link?email=user%40example.com&code=login-code`,

@@ -88,7 +88,12 @@ export async function login(
     }
     return res.json(response);
   }
-  this.setCookieAndGoToReturnURLIfSet(loginResponse.session, { req, res });
+  this.setCookieAndGoToReturnURLIfSet(loginResponse.session, {
+    req,
+    res,
+    /* Reloading an OAuth callback would redeem its single-use code again. */
+    redirectToOriginalUrl: loginParams.type === "username",
+  });
 }
 
 export const getBasicSessionErrorCode = (session: Pick<BasicSession, "expires" | "sid">) => {
