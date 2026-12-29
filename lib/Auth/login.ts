@@ -40,6 +40,7 @@ export async function login(
           websiteUrl,
           data,
         }),
+      { httpReq: req, res },
     );
 
     if (typeof result === "string" || !result.session) {
@@ -71,6 +72,9 @@ export async function login(
     socketId: undefined,
   });
 
+  if (res.headersSent) {
+    return;
+  }
   if (!loginResponse.session) {
     const response = getAuthResponse("login", loginResponse.response);
     if (!response.success) {

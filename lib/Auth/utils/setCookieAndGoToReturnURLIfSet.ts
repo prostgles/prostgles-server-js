@@ -68,7 +68,12 @@ export function setCookieAndGoToReturnURLIfSet(
     return res.redirect(safeReturnUrl);
   }
   const safeOriginalUrl = getSafeReturnURL(req.originalUrl, AUTH_RETURN_URL_PARAM_NAME);
-  if (safeOriginalUrl && !matchesRoute(this.authRoutes.magicLinks, safeOriginalUrl)) {
+  /* Reloading a callback would redeem its single-use code a second time. */
+  if (
+    safeOriginalUrl &&
+    !matchesRoute(this.authRoutes.magicLinks, safeOriginalUrl) &&
+    !matchesRoute(this.authRoutes.loginWithProvider, safeOriginalUrl)
+  ) {
     return res.redirect(safeOriginalUrl);
   }
   return res.redirect("/");

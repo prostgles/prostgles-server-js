@@ -63,7 +63,7 @@ export type BasicSession = {
 };
 
 type SocketClientRequest = { socket: ClientSocketWithCachedData; httpReq?: undefined };
-type HttpClientRequest = {
+export type HttpClientRequest = {
   httpReq: ExpressReq;
   res: ExpressRes;
   socket?: undefined;
@@ -449,7 +449,8 @@ export type LoginSignupConfig<S, SUser extends SessionUser> = {
 
   /**
    * Authenticates local credentials or an OAuth profile. Return a session to sign in,
-   * a success code for a further step, or a failure code.
+   * a success code for a further step, or a failure code. To challenge a provider login,
+   * set a temporary cookie and redirect with `request.res` before returning the failure code.
    */
   login: (
     params: LoginParams,
@@ -457,6 +458,7 @@ export type LoginSignupConfig<S, SUser extends SessionUser> = {
     db: DB,
     client: LoginClientInfo,
     getMagicLinkUrl: (data: MagicLinkOrOTPData, websiteUrl: string) => string,
+    request: HttpClientRequest,
   ) => Awaitable<LoginResponse>;
 
   /** Ends the session identified by the cookie when the user signs out. */
