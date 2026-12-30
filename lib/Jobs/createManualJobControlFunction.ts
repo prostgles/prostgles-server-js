@@ -6,7 +6,7 @@ import type {
   ServerFunctionDefinition,
   UnrestrictedFunctionContext,
 } from "../PublishParser/defineServerFunction";
-import { getManualJobControlInput } from "./getManualJobControlInput";
+import { getJobControlInput } from "./getJobControlInput";
 import type {
   JobControlOperation,
   JobRecord,
@@ -46,12 +46,17 @@ export const createManualJobControlFunction = <
       ) => MaybePromise<void>)
     | undefined;
 }) => {
-  const input = getManualJobControlInput<Schema, Selection>(params, selection);
   const functionDefinition = {
-    input,
+    inputSchema: getJobControlInput({
+      params,
+      selection,
+      start: { jobId: { type: "string", optional: true } },
+      existing: { jobId: "string" },
+      allowParamOverrides: true,
+    }),
     description,
     unrestrictedDbAccess: true as const,
-    jobControl: { jobName, manualJobIdArgName: "jobId" as const, operation: selection },
+    jobControl: { jobName, operation: selection },
     run: (
       input: {
         jobId?: string;

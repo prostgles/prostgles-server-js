@@ -211,7 +211,7 @@ export const testExecutionContext = async (db: DB) => {
             functions: {
               readExecution: defineFunction({ run: () => readExecution() }),
               readLookup: defineFunction({
-                input: [
+                inputSchema: [
                   { lookup: { type: "ValueLookup", table: "pg_class", column: "relname" } },
                   { lookup: { type: "ValueLookup", table: records, column: "slug" } },
                   { lookup: { type: "ValueLookup", table: noKey, column: "value" } },
@@ -340,7 +340,7 @@ export const testExecutionContext = async (db: DB) => {
                 },
               }),
               outer: defineFunction({
-                input: {
+                inputSchema: {
                   rows: { type: "RowLookup[]", table: records },
                   slug: { type: "ValueLookup", table: records, column: "slug" },
                   keylessRow: { type: "RowLookup", table: noKey },

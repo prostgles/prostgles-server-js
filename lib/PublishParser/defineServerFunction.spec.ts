@@ -18,7 +18,7 @@ type TestSchema = {
 void describe("defineFunction type test", async () => {
   await test("Type test", () => {
     defineFunction({
-      input: { a: "number", b: "string" },
+      inputSchema: { a: "number", b: "string" },
       run: (args, context) => {
         args.a + 5;
         context.user.id;

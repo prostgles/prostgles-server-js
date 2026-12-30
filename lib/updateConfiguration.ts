@@ -22,11 +22,18 @@ export const updateConfiguration = async (
   }
 
   const changedOptions = pickKeys(newOpts, optionsThatChanged, false);
+  const onlyUpdatesClients = optionsThatChanged.every((updatedKey) =>
+    clientOnlyUpdateKeys.some((key) => key === updatedKey),
+  );
   if ("functions" in changedOptions) {
     validateServerFunctions(changedOptions.functions);
   }
   if ("functions" in changedOptions || "jobs" in changedOptions) {
-    validateJobControlBindings({ ...prgl.opts, ...changedOptions });
+    /* A schema rebuild validates the new joins after table configuration and onMount. */
+    validateJobControlBindings(
+      { ...prgl.opts, ...changedOptions },
+      onlyUpdatesClients ? prgl.dboBuilder : undefined,
+    );
   }
   if ("functions" in changedOptions) {
     prgl.dboBuilder.functionTsDefinitions = undefined;
@@ -46,9 +53,6 @@ export const updateConfiguration = async (
 
   const onlyUpdatesHooks = optionsThatChanged.every((updatedKey) =>
     nonOnReadyUpdateKeys.some((key) => key === updatedKey),
-  );
-  const onlyUpdatesClients = optionsThatChanged.every((updatedKey) =>
-    clientOnlyUpdateKeys.some((key) => key === updatedKey),
   );
   if (!onlyUpdatesHooks && !onlyUpdatesClients) {
     await prgl.init(onReady, { type: "prgl.update", newOpts });

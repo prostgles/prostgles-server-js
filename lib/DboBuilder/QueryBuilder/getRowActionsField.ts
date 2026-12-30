@@ -1,9 +1,4 @@
-import {
-  getActionFunctions,
-  isDefined,
-  ROW_ACTIONS_COLUMN,
-  type ActionFunction,
-} from "prostgles-types";
+import { getRowActions, isDefined, ROW_ACTIONS_COLUMN, type RowAction } from "prostgles-types";
 import type { ParsedTableRule } from "../../PublishParser/PublishParser";
 import type { LocalParams, PGIdentifier } from "../DboBuilderTypes";
 import { QueryAccessError } from "../QueryAccessError";
@@ -12,6 +7,7 @@ import { prepareWhere } from "../ViewHandler/prepareWhere";
 import type { FieldSpec } from "./Functions/Functions";
 import { getCaseExpression } from "./parseCaseExpression";
 import { replaceContextPlaceholders } from "../../PublishParser/getPublishedObjectFromResult";
+import { getJobActionFilter } from "../../Jobs/getJobActionFilter";
 
 export const getRowActionsField = async (
   table: ViewHandler,
@@ -28,13 +24,22 @@ export const getRowActionsField = async (
     name: table.name,
     columns: allowedFields.select.map((name) => ({ name, select: true })),
   };
-  const prepareLookup = async ({ lookup }: ActionFunction) => {
+  const prepareLookup = async ({ methodName, lookup }: RowAction) => {
     /* ValueLookup validation also filters by the supplied value. */
     if (lookup.type === "ValueLookup" && !allowedFields.filter.includes(lookup.column)) {
       return { lookup, preparedWhere: undefined };
     }
+    const job = methods?.get(methodName)?.jobControl;
+    let filter = replaceContextPlaceholders(lookup.filter ?? {}, publishParams, "runtime");
+    if (job && lookup.type === "ValueLookup") {
+      const runFilter = getJobActionFilter(job, allowedFields.filter);
+      if (!runFilter) {
+        return { lookup, preparedWhere: undefined };
+      }
+      filter = { $and: [filter, runFilter] };
+    }
     const preparedWhere = await prepareWhere(table, {
-      filter: replaceContextPlaceholders(lookup.filter ?? {}, publishParams, "runtime"),
+      filter,
       select: undefined,
       tableRule,
       localParams,
@@ -54,8 +59,8 @@ export const getRowActionsField = async (
         if (scope && !scope.methods?.[name]) {
           return;
         }
-        const lookups = getActionFunctions({ [name]: method }, actionTable);
-        const branches = await Promise.all(lookups.map(prepareLookup));
+        const rowActions = getRowActions({ [name]: method }, actionTable);
+        const branches = await Promise.all(rowActions.map(prepareLookup));
         /* An inaccessible required input makes the entire function unusable. */
         if (
           branches.some(

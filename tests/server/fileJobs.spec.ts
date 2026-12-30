@@ -51,7 +51,10 @@ export const testFileJobs = async (db: DB) => {
         jobs: {
           definitions: {
             link: defineJob({
-              trigger: { type: "row", table: "files", on: { insert: true }, jobIdColumn: "job_id" },
+              type: "row",
+              table: "files",
+              on: { insert: true },
+              jobIdColumn: "job_id",
               run: async () => {},
             }),
           },
@@ -149,11 +152,16 @@ export const testFileJobs = async (db: DB) => {
         jobs: {
           definitions: {
             link: defineJob({
-              trigger: { type: "row", table: files, on: { insert: true }, jobIdColumn: "job_id" },
+              type: "row",
+              table: files,
+              on: { insert: true },
+              jobIdColumn: "job_id",
               run: async () => {},
             }),
             ingest: defineJob({
-              trigger: { type: "row", table: `${files}_versions`, on: { insert: true } },
+              type: "row",
+              table: `${files}_versions`,
+              on: { insert: true },
               run: async ({ row, dbo }) => {
                 assert(objects.has(row.storage_key), "Worker ran before storage upload completed");
                 assert(await dbo[files].findOne({ id: row.file_id }), "Worker ran before commit");

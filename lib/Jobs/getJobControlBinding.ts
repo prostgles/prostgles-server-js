@@ -2,28 +2,33 @@ import {
   getFieldTypeObj,
   getFunctionInputVariants,
   getJobControlInputOperations,
-  getJSONBSchemaValidationError,
-  getObjectEntries,
-  fromEntries,
+  isEqual,
+  jobsTableIdColumn,
   pickKeys,
   type JSONB,
 } from "prostgles-types";
+import { resolveJoinPath } from "../DboBuilder/ViewHandler/parseJoinPath";
+import type { ViewHandler } from "../DboBuilder/ViewHandler/ViewHandler";
 import type { Prostgles } from "../Prostgles";
 import type { ServerFunctionDefinition } from "../PublishParser/defineServerFunction";
 import { getJobDefinition, getJobTableName } from "./getJobDefinition";
+import { getLinkedJobFilter } from "./getJobTableActions";
 import { jobControlStatuses, type JobControlBinding } from "./JobTypes";
 import { getAllowedJobControlOperations } from "./jobControlFunctionUtils";
 
 export const getJobControlBinding = (
   jobs: Prostgles["opts"]["jobs"],
   method: ServerFunctionDefinition,
+  jobsTable?: ViewHandler,
 ): JobControlBinding | undefined => {
   const control = method.jobControl;
-  if (!control) return;
-  const { jobName, manualJobIdArgName, triggerRowArgName } = control;
-  const { trigger } = getJobDefinition(jobs, jobName);
+  if (!control) {
+    return;
+  }
+  const { jobName } = control;
+  const job = getJobDefinition(jobs, jobName);
   const operations = getAllowedJobControlOperations(control.operation);
-  const variants = getFunctionInputVariants(method.input ?? {});
+  const variants = getFunctionInputVariants(method.inputSchema ?? {});
   const operationsByVariant = variants.map(getJobControlInputOperations);
   const inputOperations = new Set(operationsByVariant.flat());
   const matchesInput =
@@ -35,48 +40,84 @@ export const getJobControlBinding = (
   if (!matchesInput || !variants.length) {
     throw new Error("Job control input must match its configured operation");
   }
+  const jobsTableName = getJobTableName(jobs);
   const binding = {
     jobName,
-    jobsTableName: getJobTableName(jobs),
+    jobsTableName,
     operations: pickKeys(jobControlStatuses, operations),
   };
-  const hasField = (
-    name: string,
-    required: Pick<JSONB.BasicType, "type"> | Pick<JSONB.RowLookup, "type" | "table">,
-  ) => {
-    const type = fromEntries(
-      getObjectEntries(required).map(([key, value]) => [key, { enum: [value] }]),
-    );
-    return variants.every((fields) => {
-      const field = fields[name];
-      return (
-        field &&
-        !getJSONBSchemaValidationError({ type }, getFieldTypeObj(field), {
-          allowExtraProperties: true,
-        }).error
-      );
-    });
-  };
-  if (manualJobIdArgName) {
-    if (trigger.type !== "manual" || !hasField(manualJobIdArgName, { type: "string" })) {
-      throw new Error(`Manual job control requires a jobId input: ${jobName}`);
+  const validateJobIdLookup = (lookup: JSONB.FieldType | undefined) => {
+    if (!lookup) {
+      return;
     }
-    return { ...binding, manualJobIdArgName };
+    if (
+      typeof lookup !== "object" ||
+      lookup.type !== "ValueLookup" ||
+      lookup.table !== jobsTableName ||
+      lookup.column !== jobsTableIdColumn
+    ) {
+      throw new Error(`Job control lookup must reference ${jobsTableName}.${jobsTableIdColumn}`);
+    }
+    return lookup;
+  };
+  if (job.type === "manual") {
+    for (const { jobId } of variants) {
+      if (!jobId) {
+        throw new Error(`Manual job control requires a jobId input: ${jobName}`);
+      }
+      if (getFieldTypeObj(jobId).type !== "string") {
+        validateJobIdLookup(jobId);
+      }
+    }
+    return { ...binding, sourceRow: undefined };
   }
-  if (trigger.type !== "row" || !trigger.jobIdColumn) {
+  if (job.type !== "row" || !job.jobIdColumn) {
     throw new Error(`Job control requires a row job with jobIdColumn: ${jobName}`);
   }
-  if (!hasField(triggerRowArgName, { type: "RowLookup", table: trigger.table })) {
-    throw new Error(`Job control lookup must reference ${trigger.table}`);
+  const lookups: JSONB.ObjectType["type"] = {};
+  for (const fields of variants) {
+    const name = fields.jobId ? "jobId" : "row";
+    const lookup = fields[name];
+    if (!lookup || (fields.jobId && fields.row)) {
+      throw new Error("Job control requires exactly one of row or jobId per variant");
+    }
+    if (lookups[name] && !isEqual(lookups[name], lookup)) {
+      throw new Error(`Conflicting job control lookups for ${name}`);
+    }
+    lookups[name] = lookup;
   }
-  return { ...binding, triggerRowArgName, rowJobIdColumn: trigger.jobIdColumn };
+  const { row, jobId } = lookups;
+  if (typeof row !== "object" || row.type !== "RowLookup" || row.table !== job.table) {
+    throw new Error(`Job control lookup must reference ${job.table}`);
+  }
+  const sourceRow = { table: job.table, jobIdColumn: job.jobIdColumn };
+  const lookup = validateJobIdLookup(jobId);
+  if (lookup) {
+    const filter = getLinkedJobFilter(jobsTableName, sourceRow, row);
+    if (!isEqual(lookup.filter, filter)) {
+      throw new Error(
+        `Job control lookup must match ${job.table}.${job.jobIdColumn} and its row filter`,
+      );
+    }
+    if (jobsTable) {
+      resolveJoinPath({
+        rawPath: filter.$existsJoined.path,
+        rootTable: jobsTableName,
+        viewHandler: jobsTable,
+      });
+    }
+  }
+  return { ...binding, sourceRow };
 };
 
-export const validateJobControlBindings = ({
-  functions,
-  jobs,
-}: Pick<Prostgles["opts"], "functions" | "jobs">) => {
+export const validateJobControlBindings = (
+  { functions, jobs }: Pick<Prostgles["opts"], "functions" | "jobs">,
+  builder: Prostgles["dboBuilder"] | undefined,
+) => {
+  const jobsTable = jobs && builder?.dboMap.get(getJobTableName(jobs));
   for (const group of Object.values(functions ?? {})) {
-    for (const method of Object.values(group.functions)) getJobControlBinding(jobs, method);
+    for (const method of Object.values(group.functions)) {
+      getJobControlBinding(jobs, method, jobsTable);
+    }
   }
 };

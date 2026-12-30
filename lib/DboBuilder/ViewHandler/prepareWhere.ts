@@ -160,7 +160,7 @@ export const prepareWhere = async (
   return {
     columnsUsed: combinedColumnsUsed,
     condition,
-    where: combinedConditions || "",
+    where: combinedConditions,
     filter: finalFilter,
     exists,
     source,

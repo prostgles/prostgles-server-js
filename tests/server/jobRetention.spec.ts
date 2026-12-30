@@ -23,12 +23,14 @@ export const testJobRetention = async (parentDb: DB) => {
     await parentDb.none(`CREATE DATABASE ${database}`);
     const defineJob = createJobDefiner<void, unknown>();
     const retained = defineJob({
-      trigger: { type: "schedule", cron: "0 0 31 2 *" },
+      type: "schedule",
+      cron: "0 0 31 2 *",
       retention: "forever",
       run: async () => {},
     });
     const other = defineJob({
-      trigger: { type: "schedule", cron: "0 0 31 2 *" },
+      type: "schedule",
+      cron: "0 0 31 2 *",
       retention: {},
       run: async () => {},
     });
@@ -214,7 +216,7 @@ export const testJobRetention = async (parentDb: DB) => {
 
       await context.test("manual jobs preserve links to unfinished descendants", async () => {
         const manual = defineJob({
-          trigger: { type: "manual" },
+          type: "manual",
           retention: "forever",
           run: async () => {},
         });
@@ -281,7 +283,7 @@ export const testJobRetention = async (parentDb: DB) => {
       await context.test(
         "pruning preserves current occurrences and fresh schedulers do not replay pruned occurrences",
         async () => {
-          retained.trigger.cron = "* * * * *";
+          retained.cron = "* * * * *";
           retained.retention = { succeeded: { maxCount: 0 } };
           try {
             await enqueueWithFreshSchedules();
@@ -307,7 +309,7 @@ export const testJobRetention = async (parentDb: DB) => {
             assert.notEqual(remainingRun.id, jobId);
             assert(remainingRun.current);
           } finally {
-            retained.trigger.cron = "0 0 31 2 *";
+            retained.cron = "0 0 31 2 *";
           }
         },
       );
@@ -355,7 +357,7 @@ export const testJobRetention = async (parentDb: DB) => {
           const occurrence = new Date(occurrenceTimestamp);
           const parseCronSchedule = cronSchedule.parseCronSchedule;
           testContext.mock.method(cronSchedule, "parseCronSchedule", (trigger: ScheduleTrigger) =>
-            trigger === retained.trigger ? () => occurrence : parseCronSchedule(trigger),
+            trigger === retained ? () => occurrence : parseCronSchedule(trigger),
           );
           const { schedules } = await validateJobDefinitions(prostgles);
           const policies = await getJobRetention(prostgles);

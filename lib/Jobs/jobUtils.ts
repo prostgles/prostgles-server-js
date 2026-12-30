@@ -8,6 +8,8 @@ import {
   type RowTrigger,
 } from "./JobTypes";
 
+export const NULL_CHARACTER = "\0";
+
 export const getJobPrimaryKeyNames = (table: TableHandler) =>
   table.columns.filter((column) => column.is_pkey).map((column) => column.name);
 

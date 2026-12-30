@@ -8,7 +8,7 @@ export const validateServerFunctions = (groups: Prostgles["opts"]["functions"]) 
       if (typeof definition.run !== "function") {
         throw new Error(`Function ${JSON.stringify(name)} must define run`);
       }
-      if (isArray(definition.input) && !definition.input.length) {
+      if (isArray(definition.inputSchema) && !definition.inputSchema.length) {
         throw new Error(`Function ${JSON.stringify(name)} must define at least one input variant`);
       }
       if (names.has(name)) {

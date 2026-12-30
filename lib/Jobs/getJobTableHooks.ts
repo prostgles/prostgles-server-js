@@ -19,25 +19,25 @@ export const getJobTableHooks = (
   const definitions = Object.entries(prostgles.opts.jobs.definitions).sort(
     ([firstName], [secondName]) => secondName.localeCompare(firstName),
   );
-  for (const [name, { trigger }] of definitions) {
-    if (trigger.type !== "row" || (!trigger.on?.insert && !trigger.on?.update)) {
+  for (const [name, job] of definitions) {
+    if (job.type !== "row" || (!job.on?.insert && !job.on?.update)) {
       continue;
     }
-    const { insert, update } = trigger.on;
+    const { insert, update } = job.on;
     let resolved: ReturnType<typeof resolveRowTrigger> | undefined;
     const hook = {
       ...getJobHook(name),
       commands: { insert: insert ? 1 : undefined, update: update ? 1 : undefined },
       /* Hooks are built before tableConfig and onMount finish creating columns. */
       get changedFields() {
-        resolved ??= resolveRowTrigger(prostgles, name, trigger);
+        resolved ??= resolveRowTrigger(prostgles, name, job);
         return resolved.changedFields;
       },
       validate: async ({ row, dbx, localParams }) => {
         if (localParams?.skipJobTriggers) return;
-        const table = dbx[trigger.table];
+        const table = dbx[job.table];
         if (!table) {
-          throw new Error(`Job source table not found: ${trigger.table}`);
+          throw new Error(`Job source table not found: ${job.table}`);
         }
         const transaction = table.getTransaction(localParams);
         if (!transaction) {
@@ -45,7 +45,7 @@ export const getJobTableHooks = (
         }
         const primaryKeyNames = getJobPrimaryKeyNames(table);
         const targetRowPkey = pickKeys(row, primaryKeyNames) as JobRecord["target_row_pkey"];
-        if (!(await matchesJobTriggerCondition(table, targetRowPkey, trigger.when))) {
+        if (!(await matchesJobTriggerCondition(table, targetRowPkey, job.when))) {
           return;
         }
         const { targetRow } = await enqueueJob(
@@ -66,8 +66,8 @@ export const getJobTableHooks = (
         }
       },
     } satisfies AfterEachTsTrigger<AnyObject, TableHandlers, any> & { hookKey: string };
-    const hooks = mergedHooks[trigger.table];
-    mergedHooks[trigger.table] = {
+    const hooks = mergedHooks[job.table];
+    mergedHooks[job.table] = {
       ...hooks,
       afterEach: [hook, ...(hooks?.afterEach ?? [])],
     };

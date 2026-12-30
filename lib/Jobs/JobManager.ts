@@ -45,7 +45,7 @@ export class JobManager {
 
   validate = async () => {
     const { schedules, dependents } = await validateJobDefinitions(this.prostgles);
-    validateJobControlBindings(this.prostgles.opts);
+    validateJobControlBindings(this.prostgles.opts, this.prostgles.dboBuilder);
     this.retention = await getJobRetention(this.prostgles);
     this.dependents = dependents;
     this.schedules = schedules;

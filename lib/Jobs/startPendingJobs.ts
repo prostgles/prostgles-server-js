@@ -38,7 +38,7 @@ export const startPendingJobs = async (
   for (const parent of requests) {
     if (isStopping()) return 0;
     const childJobName = parent.child_name;
-    const childJobDefinition = getJobDefinition(prostgles.opts.jobs, childJobName);
+    const childJob = getJobDefinition(prostgles.opts.jobs, childJobName);
     const userId = getJobExecutionUserId(parent);
     const primaryKey = parent.target_row_pkey;
     const claim = async (transaction: Pick<JobTransaction["t"], "oneOrNone">) => {
@@ -73,18 +73,21 @@ export const startPendingJobs = async (
             if (!(await claim(t))) {
               return;
             }
-            const { trigger } = childJobDefinition;
-            if (trigger.type !== "row" || trigger.table !== parent.target_table)
+            if (childJob.type !== "row" || childJob.table !== parent.target_table) {
               throw new Error(
                 `Dependent job ${childJobName} no longer targets ${parent.target_table}`,
               );
-            const table = dbx[trigger.table];
-            if (!table) throw new Error(`Job source table not found: ${trigger.table}`);
+            }
+            const table = dbx[childJob.table];
+            if (!table) {
+              throw new Error(`Job source table not found: ${childJob.table}`);
+            }
             if (
               !(await lockTargetRow(table, primaryKey, t)) ||
-              !(await matchesJobTriggerCondition(table, primaryKey, trigger.when))
-            )
+              !(await matchesJobTriggerCondition(table, primaryKey, childJob.when))
+            ) {
               return;
+            }
             await runTableHook(table, [primaryKey], () =>
               enqueueJob(prostgles, { dbx, t }, childJobName, primaryKey, {
                 userId,
@@ -110,7 +113,7 @@ export const startPendingJobs = async (
             ...getNewJob({
               name: childJobName,
               targetTable: parent.target_table,
-              retry: childJobDefinition.retry,
+              retry: childJob.retry,
               targetRowPkey: primaryKey,
               userId,
               initiatedBy: parent.initiated_by,

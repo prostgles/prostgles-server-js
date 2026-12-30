@@ -31,10 +31,8 @@ export const enqueueJob = async (
   }
   const params = await getJobParams(prostgles, definition.params, options.params ?? {});
   const jobs = getJobTableHandler(prostgles, transaction);
-  const table = definition.trigger.type === "row" ? definition.trigger.table : null;
+  const { table = null, jobIdColumn } = definition.type === "row" ? definition : {};
   const tableSQL = prostgles.jobs.tableSQL;
-  const jobIdColumn =
-    definition.trigger.type === "row" ? definition.trigger.jobIdColumn : undefined;
   const rowTable = jobIdColumn !== undefined && table !== null ? transaction.dbx[table] : undefined;
   const targetRowFilter =
     table !== null && prostgles.isMedia(table) ?

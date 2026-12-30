@@ -281,7 +281,7 @@ export const runClientMethod = async function (
     throw "Disallowed/missing function " + JSON.stringify(name);
   }
 
-  const inputSchema = functionDefinition.input;
+  const { inputSchema } = functionDefinition;
   if (!inputSchema && input !== undefined) {
     throw "Function " + JSON.stringify(name) + " does not accept any arguments";
   }

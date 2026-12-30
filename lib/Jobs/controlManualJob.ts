@@ -4,6 +4,7 @@ import { withPreparedJob } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { enqueueJob } from "./enqueueJob";
 import { getJobParams } from "./getJobParams";
+import { lockReadableJob } from "./getJobTableHandler";
 import type { JobRecord, JobTransaction, ManualJobControlOptions, ParamsSchema } from "./JobTypes";
 import { assertJobControlStatus } from "./jobUtils";
 
@@ -18,14 +19,10 @@ export const controlManualJob = async <S>(
   const transactionJobs = prostgles.jobs.api.withTransaction(transaction.dbx);
   let job: JobRecord | undefined;
   if (jobId !== undefined) {
-    if (!(await transactionJobs.get(jobId))) throw new Error("Job is unavailable or not readable");
-    job =
-      (await transaction.t.oneOrNone<JobRecord>(
-        `SELECT * FROM ${prostgles.jobs.tableSQL} WHERE id = \${jobId} FOR UPDATE`,
-        { jobId },
-      )) ?? undefined;
-    if (!job || !(await transactionJobs.get(jobId)))
+    if (!(await transactionJobs.get(jobId))) {
       throw new Error("Job is unavailable or not readable");
+    }
+    job = await lockReadableJob(prostgles, transaction, transactionJobs, jobId);
     if (job.job_name !== name || job.target_table !== null) {
       throw new Error("Job does not match the manual job definition");
     }

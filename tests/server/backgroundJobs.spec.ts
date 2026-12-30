@@ -6,8 +6,10 @@ import { test, type TestContext } from "node:test";
 import pgPromise from "pg-promise";
 import {
   fromEntries,
+  getJobControls,
   isObject,
   isFunctionInputUnion,
+  jobsTableIdColumn,
   ROW_ACTIONS_COLUMN,
   type JobValue,
   type JSONB,
@@ -19,6 +21,7 @@ import prostgles, {
   createJobDefiner,
   createJobControlFunctionDefiner,
   defineFunction,
+  getJobTableActions,
   type AuditTableRow,
   type InvocationAuditRow,
   type DBOFullyTyped,
@@ -33,6 +36,7 @@ import prostgles, {
   type ParamsSchema,
   type ProstglesInitOptions,
   type RowTrigger,
+  type ServerFunctionDefinition,
 } from "prostgles-server";
 import { Prostgles, type DB } from "prostgles-server/dist/Prostgles";
 import { createExecutionContext } from "prostgles-server/dist/ExecutionContext";
@@ -113,13 +117,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
     const defineJob = createJobDefiner<JobTestSchema>();
     const controlDefinitions = {
       process: defineJob({
-        trigger: {
-          type: "row",
-          table,
-          on: { insert: true, update: ["revision"] },
-          jobIdColumn: "job_id",
-          when: { enabled: true },
-        },
+        type: "row",
+        table,
+        on: { insert: true, update: ["revision"] },
+        jobIdColumn: "job_id",
+        when: { enabled: true },
         params: { size: { jsonbSchema: { type: "number" }, default: 10 } },
         retry: { maxAttempts: 3, delayMs: 10, backoff: "exponential" },
         concurrency: 2,
@@ -177,7 +179,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const running = await instance!.jobs.get(run.id);
             assert.equal(running?.logs?.length, maxJobLogEntries);
             assert.equal(withoutTimestamp(running.logs[0]), "1");
-            await logProgress("Next", { done: 1, total: 2 });
+            await logProgress("Next\u0000step", { done: 1, total: 2 });
             await log("x".repeat(maxJobLogMessageLength + 1));
             await log([]);
             fail("After logging");
@@ -193,9 +195,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               await assert.rejects(progress(done, total), /Invalid job progress/);
             }
             await progressMessage("Preparing");
-            await warn("Missing link");
+            await warn("Missing\u0000link");
             const initialProgress = (await instance!.jobs.get(run.id))!;
-            assert.deepEqual(initialProgress.warnings, ["Missing link"]);
+            assert.deepEqual(initialProgress.warnings, ["Missing\uFFFDlink"]);
             assert.equal(initialProgress.progress_message, "Preparing");
             assert.equal(initialProgress.progress_numeric, null);
             await progress(1, 2);
@@ -248,6 +250,18 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       tableConfig: {
         users,
         [queueName]: { columns: { child_name: "TEXT", output: "JSONB" } },
+        [table]: {
+          columns: {
+            id: "SERIAL PRIMARY KEY",
+            revision: "INTEGER NOT NULL DEFAULT 1",
+            enabled: "BOOLEAN NOT NULL DEFAULT TRUE",
+            owner: `UUID NOT NULL DEFAULT '${aliceId}'`,
+            mode: "TEXT",
+            note: "TEXT",
+            updated: "TIMESTAMPTZ DEFAULT now()",
+            job_id: `UUID REFERENCES ${queue}(id) CHECK (note IS DISTINCT FROM 'reject job link' OR job_id IS NULL)`,
+          },
+        },
       },
       joins: [{ tables: [queueName, table], on: [{ user_id: "owner" }] }],
       auth,
@@ -268,6 +282,12 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 if (row.note === "reject preparation") throw new Error("Preparation rejected");
               },
             }),
+            controlWithParams: defineJobControl({
+              jobName: "process",
+              operation: ["startOrRetry", "rerun", "cancel"],
+              allowParamOverrides: true,
+              run: ({ params }) => assert.equal(params.size, 42),
+            }),
             rerunRecord: defineJobControl({
               jobName: "process",
               operation: "rerun",
@@ -281,7 +301,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               operation: ["startOrRetry"],
             }),
             rerunJob: defineFunction({
-              input: {
+              inputSchema: {
                 id: {
                   type: "ValueLookup",
                   table: queueName,
@@ -311,14 +331,14 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 ),
             }),
             restrictedJob: defineFunction({
-              input: {
+              inputSchema: {
                 row: restrictedLookup,
                 other: { type: "RowLookup", table: queueName },
               },
               run: () => undefined,
             }),
             lookupByJobName: defineFunction({
-              input: {
+              inputSchema: {
                 name: { type: "ValueLookup", table: queueName, column: "job_name" },
                 row: { type: "RowLookup", table: queueName },
               },
@@ -327,7 +347,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             cancelJob: defineFunction({
               // Exercise the jobs API in unrestricted contexts as well as rerunJob's restricted context.
               unrestrictedDbAccess: true,
-              input: {
+              inputSchema: {
                 row: { type: "RowLookup", table: queueName, filter: { status: "running" } },
                 optionalRow: { ...restrictedLookup, optional: true },
               },
@@ -440,7 +460,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         >();
         const validationJobs = {
           retry: createJobDefiner()({
-            trigger: { type: "manual" },
+            type: "manual",
             retention: "forever",
             runAs: "user",
             retry: { maxAttempts: 2, delayMs: 0 },
@@ -452,7 +472,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           delegate: createJobDefiner()({
-            trigger: { type: "manual" },
+            type: "manual",
             retention: "forever",
             runAs: { userId: bobId },
             run: async ({ run, signal, user, dbo }) => {
@@ -467,13 +487,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           process: createJobDefiner()({
-            trigger: {
-              type: "row",
-              table: "job_validation_target",
-              on: { insert: true, update: { "*": 1 } },
-              jobIdColumn: "job_id",
-              when: { id: { $gt: 0 } },
-            },
+            type: "row",
+            table: "job_validation_target",
+            on: { insert: true, update: { "*": 1 } },
+            jobIdColumn: "job_id",
+            when: { id: { $gt: 0 } },
             retry: { maxAttempts: 2, delayMs: 0 },
             run: async ({ dbo, run }) => {
               await dbo.job_validation_setup!.insert!({ job_id: run.id });
@@ -518,7 +536,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               },
               onMount: async ({ _db }) => {
                 await _db.none(
-                  "CREATE TABLE job_validation_target (id serial PRIMARY KEY, job_id UUID)",
+                  `CREATE TABLE job_validation_target (
+                    id serial PRIMARY KEY,
+                    job_id UUID REFERENCES job_validation_queue(id),
+                    other_job_id UUID REFERENCES job_validation_queue(id)
+                  )`,
                 );
               },
             },
@@ -566,22 +588,52 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const liveFunctions = prgl.opts.functions!;
           const members = liveFunctions.members!;
           const publishedControl = members.functions.control!;
-          await assert.rejects(
+          const updateControl = (control: ServerFunctionDefinition) =>
             initialized.update({
-              functions: {
-                members: {
-                  ...members,
-                  functions: {
-                    control: {
-                      input: publishedControl.input,
-                      run: publishedControl.run,
-                      jobControl: { ...publishedControl.jobControl!, operation: ["startOrRetry"] },
-                    },
-                  },
-                },
-              },
+              functions: { members: { ...members, functions: { control } } },
+            });
+          await assert.rejects(
+            updateControl({
+              ...publishedControl,
+              jobControl: { ...publishedControl.jobControl!, operation: ["startOrRetry"] },
             }),
             /Job control input must match/,
+          );
+          const { inputSchema } = publishedControl;
+          assert(inputSchema && !isFunctionInputUnion(inputSchema));
+          const jobIdLookup = {
+            type: "ValueLookup",
+            table: "job_validation_queue",
+            column: jobsTableIdColumn,
+          } satisfies JSONB.ValueLookup;
+          await assert.rejects(
+            updateControl({
+              ...publishedControl,
+              inputSchema: { ...inputSchema, jobId: jobIdLookup },
+            }),
+            /exactly one of row or jobId/,
+          );
+          await assert.rejects(
+            updateControl({
+              ...publishedControl,
+              inputSchema: [
+                inputSchema,
+                { jobId: jobIdLookup },
+                { jobId: { ...jobIdLookup, filter: { status: "failed" } } },
+              ],
+            }),
+            /Conflicting job control lookups for jobId/,
+          );
+          const manual = createJobControlFunctionDefiner()(validationJobs)({
+            jobName: "retry",
+            operation: "cancel",
+          });
+          await assert.rejects(
+            updateControl({
+              ...manual,
+              inputSchema: { jobId: { ...jobIdLookup, table: "job_validation_target" } },
+            }),
+            /Job control lookup must reference job_validation_queue.id/,
           );
           await assert.rejects(initialized.update({ jobs: undefined }), /Unknown job: process/);
           assert.equal(prgl.opts.functions, liveFunctions);
@@ -810,37 +862,159 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               }
             }
           });
+          const rerunControl = createJobControlFunctionDefiner()(validationJobs)({
+            jobName: "process",
+            operation: "rerun",
+          });
+          rerunControl.jobControl.operation satisfies "rerun";
+          const filteredRerun = {
+            ...rerunControl,
+            inputSchema: {
+              row: { ...rerunControl.inputSchema.row, filter: { other_job_id: null } },
+            },
+          } satisfies ServerFunctionDefinition;
+          const customControl = defineFunction({
+            ...filteredRerun,
+            run: ({ row }) => Number(row.id),
+          });
+          const actions = getJobTableActions({
+            jobs: prgl.opts.jobs,
+            functions: {
+              members: { ...members, functions: { rerun: filteredRerun, customControl } },
+            },
+          });
+          await assert.rejects(
+            initialized.update({ functions: actions }),
+            /Joining job_validation_queue to job_validation_target is disallowed or missing/,
+          );
+          prgl.opts.joins = "inferred";
           await prgl.refreshDBO();
           assert.equal(contextsCreated, 2);
+          await t.test(
+            "row job actions use the current link without enabling transactions",
+            async () => {
+              await initialized.update({ functions: actions });
+              try {
+                await assert.rejects(
+                  initialized.update({
+                    jobs: {
+                      ...prgl.opts.jobs,
+                      definitions: {
+                        ...validationJobs,
+                        process: { ...validationJobs.process, jobIdColumn: "other_job_id" },
+                      },
+                    },
+                  }),
+                  /lookup must match job_validation_target.other_job_id/,
+                );
+                const alice = await initialized.getClientDBHandlers({ userId: aliceId }, undefined);
+                const { job_id: jobId } = await alice.clientDb.job_validation_target!.insert!(
+                  { id: 4 },
+                  { returning: "*" },
+                );
+                assert(typeof jobId === "string");
+                await eventually(
+                  async () => (await initialized.jobs.get(jobId))?.status === "succeeded",
+                );
+                const getActions = () =>
+                  alice.clientDb.job_validation_queue!.findOne!(
+                    { id: jobId },
+                    { select: { [ROW_ACTIONS_COLUMN]: 1 } },
+                  );
+                assert.deepEqual(await getActions(), { [ROW_ACTIONS_COLUMN]: ["rerun"] });
+                /* A replacement handler accepting only a row must not advertise a jobId input. */
+                const custom = alice.clientMethods.customControl!;
+                assert.deepEqual(custom.inputSchema, filteredRerun.inputSchema);
+                assert.equal(await custom.run({ row: { id: 4 } }), 4);
+                const rerun = alice.clientMethods.rerun!;
+                const next = await rerun.run({ jobId });
+                assert(isObject(next) && typeof next.jobId === "string");
+                assert.notEqual(next.jobId, jobId);
+                const nextJobId = next.jobId;
+                await eventually(
+                  async () => (await initialized.jobs.get(nextJobId))?.status === "succeeded",
+                );
+                const getTarget = () => alice.clientDb.job_validation_target!.findOne!({ id: 4 });
+                assert.equal((await getTarget())?.job_id, nextJobId);
+                assert.deepEqual(await getActions(), { [ROW_ACTIONS_COLUMN]: [] });
+                await assert.rejects(rerun.run({ jobId }), /does not reference an existing row/);
+                /* A link can also change between input validation and the row lock. */
+                const rerunAs = (userId: string) =>
+                  prgl.runWithExecution(
+                    createExecutionContext(undefined, { id: userId, type: "member" }),
+                    () =>
+                      initialized.jobs.control("process", { rowJobId: jobId, operation: "rerun" }),
+                  );
+                await assert.rejects(rerunAs(aliceId), /Job row changed/);
+                await assert.rejects(rerunAs(bobId), /Job is unavailable or not readable/);
+
+                /* A second row matching the lookup cannot make the actual target eligible. */
+                await initialized._db.none(
+                  `UPDATE job_validation_target SET other_job_id = $1 WHERE id = 4;
+                   INSERT INTO job_validation_target (id, job_id) VALUES (5, $2)`,
+                  [jobId, nextJobId],
+                );
+                await assert.rejects(
+                  rerun.run({ jobId: nextJobId }),
+                  /Job row is no longer readable/,
+                );
+                await initialized._db.none(
+                  `DELETE FROM job_validation_target WHERE id = 5;
+                   UPDATE job_validation_target SET other_job_id = NULL WHERE id = 4`,
+                );
+
+                /* Revoke access to the run while the control waits for the source row. */
+                const { denied } = await initialized._db.tx(async (gate) => {
+                  await gate.one("SELECT id FROM job_validation_target WHERE id = 4 FOR UPDATE");
+                  const denied = assert.rejects(
+                    rerun.run({ jobId: nextJobId }),
+                    /Job is unavailable or not readable/,
+                  );
+                  await waitForControlClaims(gate, 1, "job_validation_target");
+                  await gate.none("UPDATE job_validation_queue SET user_id = $1 WHERE id = $2", [
+                    bobId,
+                    nextJobId,
+                  ]);
+                  return { denied };
+                });
+                await denied;
+                assert.equal((await getTarget())?.job_id, nextJobId);
+              } finally {
+                await initialized.update({ functions: liveFunctions });
+              }
+            },
+          );
           const definition = prgl.opts.jobs!.definitions.process!;
-          const trigger = definition.trigger;
-          assert(trigger.type === "row" && trigger.on);
-          trigger.on.update = { missing: 0 };
+          assert(definition.type === "row" && definition.on);
+          definition.on.update = { missing: 0 };
           await assert.rejects(prgl.refreshDBO(), /Invalid on\.update for process.*missing/s);
-          delete trigger.on.update;
+          delete definition.on.update;
           const configuredJobs = prgl.opts.jobs!.definitions;
           configuredJobs.otherTable = {
-            trigger: { type: "row", table: "job_validation_setup" },
+            type: "row",
+            table: "job_validation_setup",
             run: () => Promise.resolve(),
           };
           configuredJobs.manual = {
-            trigger: { type: "manual" },
+            type: "manual",
             retention: "forever",
             run: () => Promise.resolve(),
           };
           for (const parentName of ["missing", "otherTable", "manual"]) {
-            trigger.on.after = { [parentName]: "success" };
+            definition.on.after = { [parentName]: "success" };
             await assert.rejects(prgl.refreshDBO(), /on\.after/);
           }
-          trigger.on.after = { process: "success" };
+          definition.on.after = { process: "success" };
           await assert.rejects(prgl.refreshDBO(), /cycle/);
           configuredJobs.followUp = {
-            trigger: { type: "row", table: trigger.table, on: { after: { process: "success" } } },
+            type: "row",
+            table: definition.table,
+            on: { after: { process: "success" } },
             run: async () => {},
           };
-          trigger.on.after = { followUp: "treeSettled" };
+          definition.on.after = { followUp: "treeSettled" };
           await assert.rejects(prgl.refreshDBO(), /cycle/);
-          delete trigger.on.after;
+          delete definition.on.after;
           delete configuredJobs.followUp;
           delete configuredJobs.otherTable;
           delete configuredJobs.manual;
@@ -854,22 +1028,24 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           control.jobName = "missing";
           await assert.rejects(prgl.refreshDBO(), /Unknown job: missing/);
           control.jobName = "process";
-          const input = publishedControl.input!;
           /* @ts-expect-error Untyped configurations must also reject empty input unions. */
-          publishedControl.input = [];
+          publishedControl.inputSchema = [];
           await assert.rejects(prgl.refreshDBO(), /control.*at least one input variant/);
-          publishedControl.input = input;
-          assert(!isFunctionInputUnion(input));
-          input.operation = { enum: ["startOrRetry"] };
+          publishedControl.inputSchema = inputSchema;
+          inputSchema.operation = { enum: ["startOrRetry"] };
           await assert.rejects(prgl.refreshDBO(), /Job control input must match/);
-          delete input.operation;
-          input.row = { type: "RowLookup", table: "missing" };
+          delete inputSchema.operation;
+          inputSchema.row = { type: "RowLookup", table: "missing" };
           await assert.rejects(
             prgl.refreshDBO(),
             /Job control lookup must reference job_validation_target/,
           );
-          input.row = { type: "RowLookup", table: "job_validation_target" };
+          inputSchema.row = { type: "RowLookup", table: "job_validation_target" };
           assert.equal(contextsCreated, 2);
+          await result.sql(
+            "ALTER TABLE job_validation_target DROP CONSTRAINT job_validation_target_job_id_fkey",
+          );
+          await assert.rejects(prgl.refreshDBO(), /foreign key to job_validation_queue.id/);
           await result.sql("ALTER TABLE job_validation_target DROP COLUMN job_id");
           await assert.rejects(prgl.refreshDBO(), /Invalid jobIdColumn for process/);
           assert.equal(contextsCreated, 2);
@@ -882,13 +1058,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await parentDb.none(`DROP DATABASE ${validationDatabase} WITH (FORCE)`);
         }
       });
-      await db.none(`CREATE TABLE ${table} (
-        id SERIAL PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1, enabled BOOLEAN NOT NULL DEFAULT TRUE,
-        owner UUID NOT NULL DEFAULT '${aliceId}', mode TEXT, note TEXT, updated TIMESTAMPTZ DEFAULT now(),
-        job_id UUID CHECK (note IS DISTINCT FROM 'reject job link' OR job_id IS NULL)
-      )`);
       instance = await prostgles<JobTestSchema>(options);
-      await db.none(`ALTER TABLE ${table} ADD FOREIGN KEY (job_id) REFERENCES ${queue}(id)`);
       assert.equal(instance.getSchema().find(({ name }) => name === queueName)?.schema, "public");
       assert((await instance.getTSSchema()).tsSchema.includes(queueName));
       await t.test("types enforce params, rows and standalone job context", () => {
@@ -930,12 +1100,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         };
         const definitions = {
           process: defineJob({
-            trigger: {
-              type: "row",
-              table: "records",
-              on: { insert: true, update: ["revision"] },
-              jobIdColumn: "job_id",
-            },
+            type: "row",
+            table: "records",
+            on: { insert: true, update: ["revision"] },
+            jobIdColumn: "job_id",
             params: {
               limit: { jsonbSchema: { type: "number" }, default: 10 },
               note: { jsonbSchema: { type: "string" }, optional: true },
@@ -953,7 +1121,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           scheduled: defineJob({
-            trigger: { type: "schedule", cron: "0 * * * *" },
+            type: "schedule",
+            cron: "0 * * * *",
             retention: { succeeded: "forever" },
             run: ({ row }) => {
               row satisfies undefined;
@@ -961,7 +1130,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           manual: defineJob({
-            trigger: { type: "manual" },
+            type: "manual",
             retention: "forever",
             params: { size: { jsonbSchema: { type: "number" }, default: 10 } },
             run: ({ row, params }) => {
@@ -975,7 +1144,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
         };
-        definitions.scheduled.trigger.cron satisfies string;
+        definitions.scheduled.cron satisfies string;
         const defineControl = createJobControlFunctionDefiner<JobSchema>()(definitions);
         const manualControl = defineControl({
           jobName: "manual",
@@ -990,31 +1159,43 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           },
         });
         manualControl.jobControl.operation satisfies "startOrRetry";
-        const manualInput: JSONBObjectTypeIfDefined<typeof manualControl.input> = {};
-        const providedParams: JSONBObjectTypeIfDefined<typeof manualControl.input> = {
+        const manualInput: JSONBObjectTypeIfDefined<typeof manualControl.inputSchema> = {};
+        const providedParams: JSONBObjectTypeIfDefined<typeof manualControl.inputSchema> = {
           params: { size: 2 },
         };
-        const invalidParams: JSONBObjectTypeIfDefined<typeof manualControl.input> = {
+        const invalidParams: JSONBObjectTypeIfDefined<typeof manualControl.inputSchema> = {
           /* @ts-expect-error Manual controls preserve parameter input types. */
           params: { size: "bad" },
         };
         const rerunControl = defineControl({ jobName: "manual", operation: "rerun" });
         /* @ts-expect-error Rerunning a manual job requires its ID. */
-        const missingJobId: JSONBObjectTypeIfDefined<typeof rerunControl.input> = {};
+        const missingJobId: JSONBObjectTypeIfDefined<typeof rerunControl.inputSchema> = {};
         const combinedControl = defineControl({
           jobName: "process",
           operation: ["startOrRetry", "cancel"],
-          run: ({ operation, row, dbx }) => {
+          allowParamOverrides: true,
+          run: ({ operation, row, dbx, params }) => {
             operation satisfies "startOrRetry" | "cancel";
+            params.limit satisfies number;
+            params.note satisfies string | undefined;
             row.revision satisfies number;
             dbx.records satisfies DBHandlerServer<JobSchema>["records"];
           },
         });
-        const combinedInput: JSONBObjectTypeIfDefined<typeof combinedControl.input> = {
+        combinedControl.jobControl.operation satisfies readonly ["startOrRetry", "cancel"];
+        type RowControlInput = JSONBObjectTypeIfDefined<typeof combinedControl.inputSchema>;
+        const combinedInput: RowControlInput = {
           operation: "cancel",
           row: { id: 1 },
         };
-        const invalidOperation: JSONBObjectTypeIfDefined<typeof combinedControl.input> = {
+        const rowStart: RowControlInput = {
+          operation: "startOrRetry",
+          row: { id: 1 },
+          params: { limit: 5 },
+        };
+        /* @ts-expect-error Only starts and reruns accept parameter overrides. */
+        const invalidRowCancel: RowControlInput = { ...combinedInput, params: { limit: 2 } };
+        const invalidOperation: RowControlInput = {
           /* @ts-expect-error Only the declared operations can be requested. */
           operation: "rerun",
           row: { id: 1 },
@@ -1027,26 +1208,28 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             params.size satisfies number;
           },
         });
-        const manualStart: JSONBObjectTypeIfDefined<typeof combinedManual.input> = {
+        const manualStart: JSONBObjectTypeIfDefined<typeof combinedManual.inputSchema> = {
           operation: "startOrRetry",
           params: { size: 2 },
         };
         /* @ts-expect-error The combined control still requires a job ID for reruns. */
-        const manualRerun: JSONBObjectTypeIfDefined<typeof combinedManual.input> = {
+        const manualRerun: JSONBObjectTypeIfDefined<typeof combinedManual.inputSchema> = {
           operation: "rerun",
         };
         /* @ts-expect-error The combined control still requires a job ID for cancellation. */
-        const manualCancel: JSONBObjectTypeIfDefined<typeof combinedManual.input> = {
+        const manualCancel: JSONBObjectTypeIfDefined<typeof combinedManual.inputSchema> = {
           operation: "cancel",
         };
         /* @ts-expect-error Cancellation has no parameter overrides. */
-        const invalidCancelParams: JSONBObjectTypeIfDefined<typeof combinedManual.input> = {
+        const invalidCancelParams: JSONBObjectTypeIfDefined<typeof combinedManual.inputSchema> = {
           operation: "cancel",
           jobId: "id",
           params: { size: 2 },
         };
         void [
           combinedInput,
+          rowStart,
+          invalidRowCancel,
           invalidOperation,
           manualStart,
           manualRerun,
@@ -1070,7 +1253,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           });
         void invalidControl;
         const manual = {
-          trigger: { type: "manual" },
+          type: "manual",
           retention: "forever",
           run: async () => {},
         } satisfies JobDefinition;
@@ -1084,6 +1267,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         defineJob(scheduleWithoutRetention);
         /* @ts-expect-error Inline scheduled definitions also require retention. */
         const missingRetention: JobsConfig<JobSchema> = { scheduled: scheduleWithoutRetention };
+        const { cron: _cron, ...scheduleWithoutCron } = definitions.scheduled;
+        /* @ts-expect-error Scheduled jobs require a cron expression in JobsConfig. */
+        ({ scheduled: scheduleWithoutCron }) satisfies JobsConfig<JobSchema>;
         const options: JobsOptions<JobSchema> = { definitions };
         const invalid: ParamsSchema = {
           // @ts-expect-error required parameters need a default
@@ -1173,7 +1359,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       );
       await t.test("on.update distinguishes every update from changed fields", async (t) => {
         const watch = (on: RowTrigger<JobTestSchema, typeof table>["on"]) =>
-          defineJob({ trigger: { type: "row", table, on }, run: async () => {} });
+          defineJob({ type: "row", table, on, run: async () => {} });
         const watchers = {
           always: watch({ update: true }),
           changed: watch({ update: "*" }),
@@ -1199,12 +1385,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test(
         "conflict updates and upsert respect row job commands and changed columns",
         async () => {
-          const trigger = definitions.process!.trigger;
-          assert(trigger.type === "row" && trigger.table === table && trigger.on);
-          const originalOn = trigger.on;
+          const processJob = controlDefinitions.process;
+          const originalOn = processJob.on;
+          assert(originalOn);
           try {
             for (const command of ["insert", "update"] as const) {
-              trigger.on = command === "insert" ? { insert: true } : { update: originalOn.update };
+              processJob.on =
+                command === "insert" ? { insert: true } : { update: originalOn.update };
               await instance!.update(
                 {
                   jobs: { tableName: queueName, definitions },
@@ -1290,7 +1477,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               assert.equal(await instance!.db[table].findOne({ id: newId + 1 }), undefined);
             }
           } finally {
-            trigger.on = originalOn;
+            processJob.on = originalOn;
             await instance!.update(
               {
                 jobs: { tableName: queueName, definitions },
@@ -1412,11 +1599,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test("job logs retain bounded ordered batches after failure", async () => {
         const { job } = await insert({ mode: "logs" });
         const { logs, progress_message, progress_numeric } = await status(job.id, "failed");
-        assert.equal(progress_message, "Next");
+        assert.equal(progress_message, "Next\uFFFDstep");
         assert.deepEqual(progress_numeric, { done: 1, total: 2 });
         assert.equal(logs?.length, maxJobLogEntries);
         assert.equal(withoutTimestamp(logs[0]), "3");
-        assert.equal(withoutTimestamp(logs.at(-2)), "Next");
+        assert.equal(withoutTimestamp(logs.at(-2)), progress_message);
         assert.ok(logs.at(-1)?.endsWith(`${"x".repeat(maxJobLogMessageLength - 1)}…`));
       });
       await t.test("reports progress independently of ordered, live warnings", async () => {
@@ -1424,7 +1611,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const completed = await status(job.id, "succeeded");
         assert.equal(completed.progress_message, "Complete");
         assert.equal(completed.logs, null);
-        assert.deepEqual(completed.warnings, ["Missing link", "Unsupported format"]);
+        assert.deepEqual(completed.warnings, ["Missing\uFFFDlink", "Unsupported format"]);
         assert.equal(completed.output, null);
         assert.deepEqual(completed.progress_numeric, { done: 2, total: 2 });
         for (const progress of [
@@ -1483,10 +1670,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test(
         "job ID writes do not recursively fire unrestricted update triggers",
         async () => {
-          const trigger = definitions.process!.trigger;
-          assert(trigger.type === "row");
-          const originalOn = trigger.on;
-          trigger.on = { ...originalOn, update: true };
+          const processJob = controlDefinitions.process;
+          const originalOn = processJob.on;
+          processJob.on = { ...originalOn, update: true };
           try {
             await instance!.update({ jobs: options.jobs }, true);
             const { row, job } = await insert();
@@ -1503,7 +1689,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             );
             assert.equal((await instance!.db[table].findOne({ id: row.id }))!.job_id, rerun.jobId);
           } finally {
-            trigger.on = originalOn;
+            processJob.on = originalOn;
             await instance!.update({ jobs: options.jobs }, true);
           }
         },
@@ -1551,8 +1737,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const bob = await instance!.getClientDBHandlers({ userId: bobId }, undefined);
         const admin = await instance!.getClientDBHandlers({ userId: adminId }, undefined);
         assert.deepEqual(
-          alice.clientSchema.methods.find((method) => method.name === "rerunJob")?.input,
-          options.functions!.members!.functions.rerunJob!.input,
+          alice.clientSchema.methods.find((method) => method.name === "rerunJob")?.inputSchema,
+          options.functions!.members!.functions.rerunJob!.inputSchema,
         );
         assert.deepEqual(await alice.clientDb[queueName]!.findOne({ id: job.id }), visibleJob);
         assert.deepEqual(await bob.clientDb[queueName]!.find(), []);
@@ -1727,39 +1913,37 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         "job controls validate and prepare in one callback, start, retry, rerun and cancel atomically",
         async () => {
           const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
-          for (const [name, triggerRowArgName, operation, allowedStatuses] of [
-            ["rerunRecord", "row", "rerun", ["succeeded"]],
-            ["cancelRecord", "row", "cancel", ["pending", "running"]],
+          for (const [name, operation, allowedStatuses] of [
+            ["rerunRecord", "rerun", ["succeeded"]],
+            ["cancelRecord", "cancel", ["pending", "running"]],
           ] as const) {
             const method = alice.clientSchema.methods.find((method) => method.name === name)!;
             assert.deepEqual(alice.clientMethods[name]!.jobControl, method.jobControl);
-            assert.deepEqual(method.input, { row: { type: "RowLookup", table } });
+            assert.deepEqual(method.inputSchema, { row: { type: "RowLookup", table } });
             assert.deepEqual(method.jobControl, {
               jobName: "process",
-              triggerRowArgName,
               operations: { [operation]: allowedStatuses },
               jobsTableName: queueName,
-              rowJobIdColumn: "job_id",
+              sourceRow: { table, jobIdColumn: "job_id" },
             });
           }
           const retryMethod = alice.clientMethods.retryRecord!;
-          assert(retryMethod.input && !isFunctionInputUnion(retryMethod.input));
-          assert.deepEqual(retryMethod.input.operation, { enum: ["startOrRetry"] });
+          assert(retryMethod.inputSchema && !isFunctionInputUnion(retryMethod.inputSchema));
+          assert.deepEqual(retryMethod.inputSchema.operation, { enum: ["startOrRetry"] });
           assert.deepEqual(retryMethod.jobControl?.operations, {
             startOrRetry: ["failed", "cancelled"],
           });
           const combinedMethod = alice.clientSchema.methods.find(
             ({ name }) => name === "controlRecord",
           )!;
-          assert.deepEqual(combinedMethod.input, {
+          assert.deepEqual(combinedMethod.inputSchema, {
             row: { type: "RowLookup", table },
             operation: { enum: ["startOrRetry", "rerun", "cancel"] },
           });
           assert.deepEqual(combinedMethod.jobControl, {
             jobName: "process",
-            triggerRowArgName: "row",
             jobsTableName: queueName,
-            rowJobIdColumn: "job_id",
+            sourceRow: { table, jobIdColumn: "job_id" },
             operations: {
               startOrRetry: ["failed", "cancelled"],
               rerun: ["succeeded"],
@@ -1996,6 +2180,28 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           }
         },
       );
+      await t.test("row controls opt in to overrides and reruns inherit them", async () => {
+        const { clientMethods } = await instance!.getClientDBHandlers(
+          { userId: aliceId },
+          undefined,
+        );
+        const row = await db.one<Pick<JobTestRow, "id">>(
+          "INSERT INTO records DEFAULT VALUES RETURNING id",
+        );
+        const control = clientMethods.controlWithParams!;
+        const start = { row, operation: "startOrRetry", params: { size: 42 } };
+        await assert.rejects(clientMethods.controlRecord!.run(start), /extra properties: params/);
+        await assert.rejects(control.run({ ...start, params: { size: "bad" } }));
+        await assert.rejects(
+          control.run({ ...start, operation: "cancel" }),
+          /extra properties: params/,
+        );
+        for (const input of [start, { row, operation: "rerun" }]) {
+          const result = await control.run(input);
+          assert(isObject(result) && typeof result.jobId === "string");
+          assert.deepEqual((await status(result.jobId, "succeeded")).params, start.params);
+        }
+      });
       await t.test(
         "job control preparation preserves sibling jobs with single-row read limits",
         async () => {
@@ -2604,17 +2810,18 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test(
         "job links run normal hooks and reruns prevent only their own job recursion",
         async () => {
-          const trigger = definitions.process!.trigger;
-          if (trigger.type !== "row") throw new Error("Expected a row trigger");
-          const originalOn = trigger.on;
+          const processJob = controlDefinitions.process;
+          const originalOn = processJob.on;
           const beforeLinks: string[] = [];
           const afterLinks: string[] = [];
           const afterAllLinks: string[] = [];
           const committedLinks: string[] = [];
           let rejectLink = false;
-          trigger.on = { ...originalOn, update: true };
+          processJob.on = { ...originalOn, update: true };
           definitions.observeLink = defineJob({
-            trigger: { type: "row", table, on: { update: ["job_id"] } },
+            type: "row",
+            table,
+            on: { update: ["job_id"] },
             run: async () => {},
           });
           try {
@@ -2708,7 +2915,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal(await instance!.db[table].count({ note: "rejected by link hook" }), 0);
             assert.equal((await records()).length, beforeRejection);
           } finally {
-            trigger.on = originalOn;
+            processJob.on = originalOn;
             delete definitions.observeLink;
             await instance!.update(
               {
@@ -2871,7 +3078,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         "manual jobs validate parameters, retry and inherit the starting user",
         async () => {
           const manual = defineJob({
-            trigger: { type: "manual" },
+            type: "manual",
             retention: "forever",
             params: { size: { jsonbSchema: { type: "number" }, default: 10 } },
             retry: { maxAttempts: 2, delayMs: 10 },
@@ -2986,15 +3193,21 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             const alice = await instance!.getClientDBHandlers({ userId: aliceId }, undefined);
             const bob = await instance!.getClientDBHandlers({ userId: bobId }, undefined);
             assert.equal(bob.clientMethods.startManualJob, undefined);
-            const combinedInput = alice.clientMethods.startManualJob!.input;
+            const combinedInput = alice.clientMethods.startManualJob!.inputSchema;
             assert(combinedInput && isFunctionInputUnion(combinedInput));
             assert.deepEqual(combinedInput, [
               {
                 operation: { enum: ["startOrRetry"] },
-                ...alice.clientMethods.startManualWithoutPreparation!.input,
+                ...alice.clientMethods.startManualWithoutPreparation!.inputSchema,
               },
-              { operation: { enum: ["rerun"] }, ...alice.clientMethods.rerunManualJob!.input },
-              { operation: { enum: ["cancel"] }, ...alice.clientMethods.cancelManualJob!.input },
+              {
+                operation: { enum: ["rerun"] },
+                ...alice.clientMethods.rerunManualJob!.inputSchema,
+              },
+              {
+                operation: { enum: ["cancel"] },
+                ...alice.clientMethods.cancelManualJob!.inputSchema,
+              },
             ]);
             checkGeneratedTypes(
               (await instance!.getTSSchema()).tsSchema,
@@ -3011,7 +3224,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             );
             assert.deepEqual(alice.clientMethods.startManualJob!.jobControl, {
               jobName: "manual",
-              manualJobIdArgName: "jobId",
+              sourceRow: undefined,
               jobsTableName: queueName,
               operations: {
                 startOrRetry: ["failed", "cancelled"],
@@ -3021,7 +3234,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             });
             assert.deepEqual(alice.clientMethods.cancelManualJob!.jobControl, {
               jobName: "manual",
-              manualJobIdArgName: "jobId",
+              sourceRow: undefined,
               jobsTableName: queueName,
               operations: { cancel: ["pending", "running"] },
             });
@@ -3182,6 +3395,38 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 rollback ? undefined : "cancelled",
               );
             }
+            /* Rerun stays available without filter access to cancel_requested. */
+            await instance!.update({
+              publish: { [queueName]: { select: { fields: ["id", "job_name", "status"] } } },
+              functions: getJobTableActions({
+                jobs: options.jobs,
+                functions: {
+                  members: {
+                    userFilter: { id: aliceId },
+                    functions: { control: functions.startManualJob },
+                  },
+                },
+              }),
+            });
+            const { clientDb, clientMethods } = await instance!.getClientDBHandlers(
+              { userId: aliceId },
+              undefined,
+            );
+            const run = await clientDb[queueName]!.findOne(
+              { id: resumed.jobId },
+              { select: { [ROW_ACTIONS_COLUMN]: 1 } },
+            );
+            assert.deepEqual(run?.[ROW_ACTIONS_COLUMN], ["control"]);
+            const controls = getJobControls({ method: clientMethods.control!, target: "run" });
+            const rerunAction = controls.find(({ operation }) => operation === "rerun");
+            assert(rerunAction);
+            /* Resolving a bound control again must not advertise other operations. */
+            assert.deepEqual(
+              getJobControls({ method: rerunAction.method, target: "run" }).map(
+                ({ operation }) => operation,
+              ),
+              ["rerun"],
+            );
           } finally {
             delete definitions.manual;
             delete functions.startManualJob;
@@ -3192,6 +3437,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               {
                 jobs: { tableName: queueName, definitions },
                 functions: options.functions,
+                publish: options.publish,
               },
               true,
             );
@@ -3207,13 +3453,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           >;
           const previousRetry = definitions.process!.retry;
           definitions.process!.retry = { maxAttempts: 2, delayMs: 0 };
-          definitions.alternate = defineJob({ trigger: rowTrigger, run: () => Promise.resolve() });
+          definitions.alternate = defineJob({ ...rowTrigger, run: () => Promise.resolve() });
           definitions.child = defineJob({
-            trigger: {
-              ...rowTrigger,
-              on: { after: { process: "success", alternate: "success" } },
-              when: { revision: 2 },
-            },
+            ...rowTrigger,
+            on: { after: { process: "success", alternate: "success" } },
+            when: { revision: 2 },
             run: ({ row }) => Promise.resolve(row.id),
           });
           const children = () => records("job_name = 'child'");
@@ -3245,11 +3489,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
 
             /* Fill a poll batch on one locked row while two workers deliver jobs on another row. */
             const sibling = defineJob({
-              trigger: {
-                ...rowTrigger,
-                on: { after: { process: "success" } },
-                when: { enabled: false },
-              },
+              ...rowTrigger,
+              on: { after: { process: "success" } },
+              when: { enabled: false },
               run: async () => {},
             });
             const siblings = Array.from(
@@ -3311,7 +3553,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             "users"
           >;
           const importRecords = defineJob({
-            trigger: parentTrigger,
+            ...parentTrigger,
             onConflict: "skip",
             run: async ({ dbo, row, run }) => {
               if (run.reason === "rerun") {
@@ -3333,7 +3575,10 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const { worker, runNext, deliver } = await setupJobTree(t, {
             importRecords,
             extract: defineJob({
-              trigger: { type: "row", table, on: { insert: true }, when: { enabled: false } },
+              type: "row",
+              table,
+              on: { insert: true },
+              when: { enabled: false },
               run: ({ row, fail }) => {
                 if (row.mode === "broken") {
                   fail("Invalid document");
@@ -3342,7 +3587,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               },
             }),
             describe: defineJob({
-              trigger: { type: "row", table, on: { after: { extract: "success" } } },
+              type: "row",
+              table,
+              on: { after: { extract: "success" } },
               retry: { maxAttempts: 2, delayMs: 0 },
               run: async ({ dbo, row, run }) => {
                 if (row.mode === "retry-description" && run.attempt === 1) {
@@ -3352,7 +3599,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               },
             }),
             resolve: defineJob({
-              trigger: followUpTrigger,
+              ...followUpTrigger,
               run: ({ dbo, row }) =>
                 dbo.records.find(
                   { owner: row.id, note: "described" },
@@ -3360,7 +3607,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 ),
             }),
             report: defineJob({
-              trigger: followUpTrigger,
+              ...followUpTrigger,
               run: ({ row }) => Promise.resolve(row.id),
             }),
           });
@@ -3436,7 +3683,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           const processJob = { ...controlDefinitions.process };
           processJob.onConflict = "reject";
           const followUp = defineJob({
-            trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
+            type: "row",
+            table,
+            on: { after: { process: "treeSettled" } },
             run: async ({ dbo, row }) => {
               await dbo.records.update({ id: row.id }, { revision: row.revision + 1 });
             },
@@ -3478,18 +3727,19 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             jobs.start("sync", {}, { row: { id }, userId: aliceId });
           const { runNext, deliver } = await setupJobTree(t, {
             sync: defineJob({
-              trigger,
+              ...trigger,
               run: async ({ row }) => {
                 await assert.rejects(start(row.id === aliceId ? bobId : aliceId), /own ancestor/);
               },
             }),
             prepare: defineJob({
-              trigger: { type: "manual" },
+              type: "manual",
               retention: "forever",
               run: async () => {},
             }),
             finish: defineJob({
-              trigger: { ...trigger, on: { after: { sync: "treeSettled" } } },
+              ...trigger,
+              on: { after: { sync: "treeSettled" } },
               run: async ({ row }) => {
                 await instance!.jobs.control("prepare", {
                   operation: "startOrRetry",
@@ -3525,21 +3775,20 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const start = (name: string) => instance!.jobs.start(name, {}, { row: { id: row.id } });
         const root = (otherName: string) =>
           defineJob({
-            trigger,
+            ...trigger,
             run: () => assert.rejects(start(otherName), /active tree/),
           });
         const { worker, runNext, deliver } = await setupJobTree(t, {
           first: root("second"),
           second: root("first"),
           finish: defineJob({
-            trigger: {
-              ...trigger,
-              on: { after: { first: "treeSettled", second: "treeSettled" } },
-            },
+            ...trigger,
+            on: { after: { first: "treeSettled", second: "treeSettled" } },
             run: async () => {},
           }),
           summary: defineJob({
-            trigger: { ...trigger, on: { after: { finish: "treeSettled" } } },
+            ...trigger,
+            on: { after: { finish: "treeSettled" } },
             run: async () => {},
           }),
         });
@@ -3566,7 +3815,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         async (t) => {
           const trigger = { type: "row", table } satisfies RowTrigger<JobTestSchema, typeof table>;
           const importFiles = defineJob({
-            trigger,
+            ...trigger,
             onConflict: "skip",
             retry: { maxAttempts: 2, delayMs: 0 },
             run: async ({ row, run, fail, jobs }) => {
@@ -3586,13 +3835,15 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           });
           const { worker, runNext, deliver } = await setupJobTree(t, {
             importFiles,
-            readFile: defineJob({ trigger, run: async () => {} }),
+            readFile: defineJob({ ...trigger, run: async () => {} }),
             describeFile: defineJob({
-              trigger: { ...trigger, on: { after: { readFile: "success" } } },
+              ...trigger,
+              on: { after: { readFile: "success" } },
               run: async () => {},
             }),
             summarize: defineJob({
-              trigger: { ...trigger, on: { after: { importFiles: "treeSettled" } } },
+              ...trigger,
+              on: { after: { importFiles: "treeSettled" } },
               run: async () => {},
             }),
           });
@@ -3629,13 +3880,17 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         async (t) => {
           const { worker, runNext, deliver } = await setupJobTree(t, {
             child: defineJob({
-              trigger: { type: "row", table, on: { after: { process: "success" } } },
+              type: "row",
+              table,
+              on: { after: { process: "success" } },
               run: async ({ row }) => {
                 await instance!.jobs.start("process", {}, { row: { id: row.id } });
               },
             }),
             finish: defineJob({
-              trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
+              type: "row",
+              table,
+              on: { after: { process: "treeSettled" } },
               run: async () => {},
             }),
           });
@@ -3661,7 +3916,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       );
       await t.test("treeSettled leaves unknown follow-ups queued", async (t) => {
         const followUp = defineJob({
-          trigger: { type: "row", table, on: { after: { process: "treeSettled" } } },
+          type: "row",
+          table,
+          on: { after: { process: "treeSettled" } },
           run: async () => {},
         });
         const { worker, runNext, deliver } = await setupJobTree(t, {
@@ -3689,12 +3946,13 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const startChild = (jobs = instance!.jobs) =>
           jobs.start("sharedChild", {}, { row: { id: aliceId } });
         const parent = defineJob({
-          trigger: { type: "manual" },
+          type: "manual",
           retention: "forever",
           run: async () => [await startChild(), await startChild()],
         });
         const sharedChild = defineJob({
-          trigger: { type: "row", table: "users" },
+          type: "row",
+          table: "users",
           onConflict: "skip",
           run: async () => {},
         });
@@ -3702,7 +3960,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           parent,
           sharedChild,
           importFiles: defineJob({
-            trigger: { type: "row", table: "users" },
+            type: "row",
+            table: "users",
             run: async () => {
               await assert.rejects(startChild(), /different parent/i);
               /* A control's preparation runs before its job has a database row. */
@@ -3719,7 +3978,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             },
           }),
           summary: defineJob({
-            trigger: { type: "row", table: "users", on: { after: { importFiles: "treeSettled" } } },
+            type: "row",
+            table: "users",
+            on: { after: { importFiles: "treeSettled" } },
             run: async () => {},
           }),
         });
@@ -3746,18 +4007,17 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         const { row: source } = await insert({ enabled: false, owner: bobId });
         const { row: related } = await insert({ enabled: false, owner: bobId });
         const parent = defineJob({
-          trigger: { type: "row", table },
+          type: "row",
+          table,
           runAs: { userId: bobId },
           run: async () => {},
         });
         const linked = defineJob({
+          type: "row",
+          table,
+          on: { update: ["revision"], after: { parent: "success" } },
+          jobIdColumn: "job_id",
           runAs: "user",
-          trigger: {
-            type: "row",
-            table,
-            on: { update: ["revision"], after: { parent: "success" } },
-            jobIdColumn: "job_id",
-          },
           run: ({ row }) => Promise.resolve(row.id),
         });
         try {
@@ -3821,7 +4081,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             definitions: {
               ...definitions,
               parent: defineJob({
-                trigger: { type: "row", table, on: { update: true } },
+                type: "row",
+                table,
+                on: { update: true },
                 retry: { maxAttempts: 2 },
                 run: () => {
                   parentRuns++;
@@ -3829,21 +4091,26 @@ export const testBackgroundJobs = async (parentDb: DB) => {
                 },
               }),
               linked: defineJob({
-                trigger: { ...childTrigger, jobIdColumn: "job_id" },
+                ...childTrigger,
+                jobIdColumn: "job_id",
                 run: async () => {},
               }),
-              rejected: defineJob({ trigger: childTrigger, run: async () => {} }),
-              userOnly: defineJob({ trigger: childTrigger, runAs: "user", run: async () => {} }),
+              rejected: defineJob({ ...childTrigger, run: async () => {} }),
+              userOnly: defineJob({ ...childTrigger, runAs: "user", run: async () => {} }),
               eligible: defineJob({
-                trigger: { ...childTrigger, when: { revision: 2 } },
+                ...childTrigger,
+                when: { revision: 2 },
                 run: async () => {},
               }),
               excluded: defineJob({
-                trigger: { ...childTrigger, when: { revision: 1 } },
+                ...childTrigger,
+                when: { revision: 1 },
                 run: async () => {},
               }),
               observer: defineJob({
-                trigger: { type: "row", table, on: { update: ["job_id"] } },
+                type: "row",
+                table,
+                on: { update: ["job_id"] },
                 run: async () => {},
               }),
             },
@@ -3955,10 +4222,9 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test(
         "manual row starts validate and link rows atomically without automatic triggers",
         async () => {
-          const trigger = definitions.process!.trigger;
-          assert(trigger.type === "row");
-          const originalOn = trigger.on;
-          delete trigger.on;
+          const processJob = controlDefinitions.process;
+          const originalOn = processJob.on;
+          delete processJob.on;
           try {
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
             const { row } = await insert();
@@ -4016,7 +4282,8 @@ export const testBackgroundJobs = async (parentDb: DB) => {
             assert.equal((await instance!.db.records.findOne({ id: row.id }))!.job_id, jobId);
 
             definitions.unlinked = defineJob({
-              trigger: { type: "row", table },
+              type: "row",
+              table,
               run: ({ row }) => Promise.resolve({ revision: row.revision }),
             });
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
@@ -4068,7 +4335,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
               3,
             );
 
-            trigger.on = { ...originalOn, update: true };
+            processJob.on = { ...originalOn, update: true };
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
             const beforeAutomatic = (await records()).length;
             const started = await instance!.jobs.start("process", {}, { row: { id: row.id } });
@@ -4077,7 +4344,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           } finally {
             rejectHook = false;
             delete definitions.unlinked;
-            trigger.on = originalOn;
+            processJob.on = originalOn;
             await instance!.update({ jobs: { tableName: queueName, definitions } }, true);
           }
         },
@@ -4086,20 +4353,23 @@ export const testBackgroundJobs = async (parentDb: DB) => {
         "schedules deduplicate across workers, respect read access and support timezones",
         async () => {
           const scheduled: string[] = [];
-          definitions.brokenSchedule = defineJob({
-            trigger: { type: "schedule", cron: "* * * * * *" },
+          const brokenSchedule = defineJob({
+            type: "schedule",
+            cron: "* * * * * *",
             retention: { succeeded: "forever" },
             runAs: "user",
             run: async () => {},
           });
+          definitions.brokenSchedule = brokenSchedule;
           await assert.rejects(
             instance!.update({ jobs: { tableName: queueName, definitions } }, true),
             /Scheduled job brokenSchedule cannot runAs user/,
           );
-          delete definitions.brokenSchedule.runAs;
+          delete brokenSchedule.runAs;
           rejectSchedule = true;
           definitions.schedule = defineJob({
-            trigger: { type: "schedule", cron: "* * * * * *" },
+            type: "schedule",
+            cron: "* * * * * *",
             retention: { succeeded: "forever" },
             run: async ({ row, run, progress }) => {
               assert.equal(row, undefined);
@@ -4194,12 +4464,13 @@ const eventually = async (check: () => boolean | Promise<boolean>) => {
   }
 };
 
-const waitForControlClaims = (gate: pgPromise.ITask<{}>, count: number) =>
+const waitForControlClaims = (gate: pgPromise.ITask<{}>, count: number, table = "records") =>
   eventually(async () => {
     await gate.one("SELECT pg_stat_clear_snapshot()");
     const waiting = await gate.one<{ count: number }>(
       `SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database()
-     AND wait_event_type = 'Lock' AND query ILIKE '%records%FOR UPDATE%'`,
+     AND wait_event_type = 'Lock' AND query ILIKE $1`,
+      [`%${table}%FOR UPDATE%`],
     );
     return waiting.count >= count;
   });

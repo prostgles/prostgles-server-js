@@ -22,7 +22,7 @@ import type { ViewHandler } from "prostgles-server/dist/DboBuilder/ViewHandler/V
 import type { DB } from "prostgles-server/dist/Prostgles";
 import {
   CHANNELS,
-  getActionFunctions,
+  getRowActions,
   ROW_ACTIONS_COLUMN,
   type AnyObject,
   type ClientSchema,
@@ -172,7 +172,7 @@ export const testClientSchemaTypes = async (db: DB) => {
               userFilter: { id: "user-guest" },
               functions: {
                 lookupTest: defineFunction({
-                  input: {
+                  inputSchema: {
                     row: {
                       type: "RowLookup",
                       table: tableName,
@@ -207,11 +207,11 @@ export const testClientSchemaTypes = async (db: DB) => {
                   run: () => ++lookupCalls,
                 }),
                 alwaysAction: defineFunction({
-                  input: { row: { type: "RowLookup", table: tableName } },
+                  inputSchema: { row: { type: "RowLookup", table: tableName } },
                   run: () => undefined,
                 }),
                 valueAction: defineFunction({
-                  input: {
+                  inputSchema: {
                     id: {
                       type: "ValueLookup",
                       table: tableName,
@@ -222,12 +222,12 @@ export const testClientSchemaTypes = async (db: DB) => {
                   run: () => undefined,
                 }),
                 arrayAction: defineFunction({
-                  input: { rows: { type: "RowLookup[]", table: tableName } },
+                  inputSchema: { rows: { type: "RowLookup[]", table: tableName } },
                   run: () => undefined,
                 }),
                 transactionTest: defineFunction({
                   description: "Insert a row in a client transaction",
-                  input: { fail: "boolean" },
+                  inputSchema: { fail: "boolean" },
                   run: ({ fail }, { withClientDbTx }) =>
                     withClientDbTx(async (tx) => {
                       const row = await tx[tableName]!.insert!(
@@ -600,7 +600,7 @@ export const testClientSchemaTypes = async (db: DB) => {
             };
             const expectedSchema = {
               name: "transactionTest",
-              input: { fail: "boolean" },
+              inputSchema: { fail: "boolean" },
               description: "Insert a row in a client transaction",
               ...expectedMetadata,
             } satisfies ClientServerFunctionSchema<typeof expectedMetadata>;
@@ -683,7 +683,10 @@ export const testClientSchemaTypes = async (db: DB) => {
                 expectedMetadata.rendering,
               );
               assert.equal(client.methodSchema.transactionTest!.clientSchemaUserId, "user-guest");
-              assert.deepEqual(client.methodSchema.transactionTest!.input, expectedSchema.input);
+              assert.deepEqual(
+                client.methodSchema.transactionTest!.inputSchema,
+                expectedSchema.inputSchema,
+              );
               const callsBeforeRun = lookupCalls;
               assert.equal(await client.methodSchema.lookupTest!.run({}), callsBeforeRun + 1);
               assert.equal(await client.methods.lookupTest!({}), callsBeforeRun + 2);
@@ -737,7 +740,7 @@ export const testClientSchemaTypes = async (db: DB) => {
                 rawSchema.methods.find(({ name }) => name === "transactionTest"),
                 {
                   name: expectedSchema.name,
-                  input: expectedSchema.input,
+                  inputSchema: expectedSchema.inputSchema,
                   description: expectedSchema.description,
                 },
               );
@@ -828,7 +831,7 @@ export const testClientSchemaTypes = async (db: DB) => {
             try {
               const guest = await instance.getClientDBHandlers({ userId: "user-guest" }, undefined);
               for (const client of [handlers, guest]) {
-                const actions = getActionFunctions(client.clientMethods, table);
+                const actions = getRowActions(client.clientMethods, table);
                 assert.deepEqual(
                   actions.map(({ methodName, argName }) => [methodName, argName]),
                   [
@@ -845,7 +848,7 @@ export const testClientSchemaTypes = async (db: DB) => {
                   { body: { $ne: "lookup-filtered" } },
                 );
                 assert.deepEqual(
-                  getActionFunctions(client.clientMethods, {
+                  getRowActions(client.clientMethods, {
                     ...table,
                     columns: table.columns.map((column) => ({ ...column, select: false })),
                   }).map(({ methodName, argName }) => [methodName, argName]),

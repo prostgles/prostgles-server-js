@@ -3,7 +3,7 @@ import { createExecutionContext } from "../ExecutionContext";
 import type { ClaimedJob } from "./claimJob";
 import { getJobContext } from "./getJobContext";
 import type { JobContext, JobRecord, JobValue, ParamsSchema } from "./JobTypes";
-import { assertJobValue, jobError, PermanentJobError } from "./jobUtils";
+import { assertJobValue, jobError, NULL_CHARACTER, PermanentJobError } from "./jobUtils";
 
 export const runJob = async (
   prostgles: Prostgles,
@@ -18,11 +18,14 @@ export const runJob = async (
   const claim = { jobId: job.id, leaseToken: job.lease_token };
   const owned =
     "id = ${jobId} AND lease_token = ${leaseToken} AND status = 'running' AND locked_until > clock_timestamp()";
-  const write = async (set: string, values: Record<string, unknown>) => {
+  const write = async (
+    set: string,
+    { message, ...values }: Record<string, unknown> & { message?: string | null },
+  ) => {
     controller.signal.throwIfAborted();
     const result = await db.oneOrNone<{ id?: string }>(
       `UPDATE ${tableSQL} SET ${set} WHERE ${owned} AND NOT cancel_requested RETURNING id`,
-      { ...claim, ...values },
+      { ...claim, ...values, message: message && replaceNullCharacters(message) },
     );
     if (!result) {
       controller.abort(new Error("Job cancelled or lease lost"));
@@ -67,11 +70,10 @@ export const runJob = async (
       timeout.unref();
     }
     const context = await getJobContext(prostgles, job);
+    const rowJob = definition.type === "row" ? definition : undefined;
     const row =
-      definition.trigger.type === "row" ?
-        await context.dbo[definition.trigger.table]?.findOne?.(job.target_row_pkey)
-      : undefined;
-    if (definition.trigger.type === "row" && !row) {
+      rowJob ? await context.dbo[rowJob.table]?.findOne?.(job.target_row_pkey) : undefined;
+    if (rowJob && !row) {
       throw new PermanentJobError("Job row is missing or not permitted");
     }
     const progress = async (done: number, total: number, message?: string | null) => {
@@ -96,7 +98,7 @@ export const runJob = async (
           line.length > maxJobLogMessageLength ?
             `${line.slice(0, maxJobLogMessageLength - 1)}…`
           : line;
-        return `${prefix} ${text.replaceAll("\0", "\uFFFD")}`;
+        return `${prefix} ${replaceNullCharacters(text)}`;
       });
       /* Keep only the tail that fits alongside this batch, in the same lease-checked update. */
       await write(
@@ -158,11 +160,11 @@ export const runJob = async (
             functionName: job.job_name,
             runAs: job.run_as,
             relatedRecords:
-              definition.trigger.type === "row" ?
+              rowJob ?
                 [
                   {
                     argName: "row",
-                    tableName: definition.trigger.table,
+                    tableName: rowJob.table,
                     rowPart: job.target_row_pkey,
                   },
                 ]
@@ -257,6 +259,9 @@ export const runJob = async (
 
 export const maxJobLogEntries = 2_000;
 export const maxJobLogMessageLength = 8_000;
+
+/* PostgreSQL rejects NUL in text, so one character can fail the entire update. */
+const replaceNullCharacters = (text: string) => text.replaceAll(NULL_CHARACTER, "\uFFFD");
 
 const validateProgress = ({ done, total }: NonNullable<JobRecord["progress_numeric"]>) => {
   if (!Number.isFinite(done) || done < 0 || !Number.isFinite(total) || total < 0 || done > total) {

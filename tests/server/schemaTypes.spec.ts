@@ -182,7 +182,7 @@ export const testSchemaTypes = async (db: DBHandlerServerInternal, pgDb: DB) => 
             public: {
               userFilter: {},
               /* @ts-expect-error JavaScript callers can supply an empty input union. */
-              functions: { invalid: { input: [], run: () => 1 } },
+              functions: { invalid: { inputSchema: [], run: () => 1 } },
             },
           },
         }),
@@ -204,7 +204,7 @@ export const testSchemaTypes = async (db: DBHandlerServerInternal, pgDb: DB) => 
         public: {
           userFilter: {},
           functions: {
-            cachedResult: { input: { value: "number" as const }, run: () => 1 },
+            cachedResult: { inputSchema: { value: "number" as const }, run: () => 1 },
           },
         },
       };
@@ -339,10 +339,10 @@ export const testSchemaTypes = async (db: DBHandlerServerInternal, pgDb: DB) => 
       }>["bytes"];
       browserBytes satisfies SharedFileTableRow["data"];
       browserBytes satisfies SharedFileTableInsertRow["data"];
-      /* @ts-expect-error Server BYTEA values retain the Buffer API. */
-      browserBytes satisfies Row["bytes"];
-      /* @ts-expect-error Server file rows also retain the Buffer API. */
-      browserBytes satisfies FileTableRow["data"];
+      /* Server BYTEA and file rows require the Buffer API for both browser representations. */
+      type BrowserBytes = typeof browserBytes;
+      type ServerBytes = Row["bytes"] | FileTableRow["data"];
+      true satisfies ([Extract<BrowserBytes, ServerBytes>] extends [never] ? true : false);
     }
     // @ts-expect-error INT columns must reject strings.
     const invalidInt: Row["int"] = "1";

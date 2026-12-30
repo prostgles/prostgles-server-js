@@ -1,6 +1,10 @@
 import express from "express";
 import path from "path";
-import prostgles, { defineFunction, getLocalStorageClient } from "prostgles-server";
+import prostgles, {
+  defineFunction,
+  getJobTableActions,
+  getLocalStorageClient,
+} from "prostgles-server";
 import { withUserRLS } from "prostgles-server/dist/DboBuilder/DboBuilder";
 import { CHANNELS } from "prostgles-types";
 import { delaySyncTriggerRegistration } from "../syncTriggerCleanup.spec";
@@ -243,10 +247,21 @@ void (async () => {
       },
     },
     functions: {
+      /* Wrapping ordinary functions must preserve their return types in GeneratedFunctionSchema. */
+      ...getJobTableActions({
+        jobs: { definitions: {} },
+        functions: {
+          wrappedSchemaTests: {
+            userFilter: { type: "schema-tests" },
+            functions: {
+              schemaResult: defineFunction({ run: (): SchemaResult | undefined => undefined }),
+            },
+          },
+        },
+      }),
       schemaTests: {
         userFilter: { type: "schema-tests" },
         functions: {
-          schemaResult: defineFunction({ run: (): SchemaResult | undefined => undefined }),
           schemaArray: defineFunction({ run: (): ReferencedTables => [] }),
           schemaRecord: defineFunction({
             run: (): NonNullable<AliasedSchema["tjson"]["table_config"]>["recType"] => null,
@@ -273,7 +288,7 @@ void (async () => {
           recursiveResult: defineFunction({ run: (): RecursiveResult => ({ value: "ok" }) }),
           sampleSchemas: defineFunction({ run: (): SampleSchema[] => [] }),
           scalarResult: defineFunction({
-            input: { value: "number" },
+            inputSchema: { value: "number" },
             run: ({ value }, { dbo }) => {
               value satisfies number;
               void dbo.users.find();
@@ -288,7 +303,7 @@ void (async () => {
         userFilter: {},
         functions: {
           myfunc: defineFunction({
-            input: { arg1: { type: "number" } },
+            inputSchema: { arg1: { type: "number" } },
             run: (
               {
                 arg1,
@@ -307,11 +322,11 @@ void (async () => {
             },
           }),
           myfuncWithBadReturn: defineFunction({
-            input: { arg1: { type: "number" } },
+            inputSchema: { arg1: { type: "number" } },
             run: () => "222",
           }),
           myfuncWithComplexReturn: defineFunction({
-            input: { arg1: { type: "number" } },
+            inputSchema: { arg1: { type: "number" } },
             run: () => {
               if (Math.random() > 0.5) {
                 return { a: 1, b: "str", c: { d: true } };
@@ -326,7 +341,7 @@ void (async () => {
         userFilter: { email: "admin@example.com" },
         functions: {
           myAdminFunc: defineFunction({
-            input: { arg1: { type: "number" } },
+            inputSchema: { arg1: { type: "number" } },
             run: ({ arg1 }, { user }) => {
               user.email === "dwadaw";
               //@ts-expect-error
@@ -345,7 +360,7 @@ void (async () => {
             },
           }),
           myfuncForDefault2: defineFunction({
-            input: { name: "string" },
+            inputSchema: { name: "string" },
             run: async () => {
               await new Promise((res) => setTimeout(res, 100));
               if (Math.PI) return { a: 1 };

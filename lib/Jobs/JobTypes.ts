@@ -3,6 +3,7 @@ import type {
   AnyObject,
   AtLeastOne,
   DBSchema,
+  ExactlyOne,
   FieldFilter,
   FullFilter,
   JobControlOperation,
@@ -74,8 +75,8 @@ export type RowTrigger<S, T extends JobTableName<S>> = {
     after?: Record<string, "success" | "treeSettled">;
   };
   /**
-   * Column that stores the latest job ID, including reruns. It must already exist and be
-   * outside the primary key. The write runs table hooks in the enqueue transaction.
+   * Column that stores the latest job ID, including reruns. It must be outside the primary
+   * key and reference the jobs table's id. The write runs table hooks in the enqueue transaction.
    */
   jobIdColumn?: keyof JobRow<S, T> & string;
   /** Filter the current row must match to start the job. Omit to accept any row. */
@@ -166,6 +167,15 @@ export type JobContext<
 };
 
 type SharedJobConflictPolicy = "queue" | "replace" | "skip";
+type RowJobOptions<S, T extends JobTableName<S>> = RowTrigger<S, T> & { retention?: never };
+type NonRowJobOptions = (ScheduleTrigger | ManualTrigger) & {
+  onConflict?: SharedJobConflictPolicy;
+  /**
+   * History policy for manual and scheduled jobs. Cleanup preserves the current
+   * scheduling minute to prevent duplicate runs.
+   */
+  retention: JobRetention;
+};
 
 /** Defines when a job runs, which inputs it accepts and how each attempt executes. */
 export type JobDefinition<
@@ -174,25 +184,20 @@ export type JobDefinition<
   P extends ParamsSchema = ParamsSchema,
   Context = undefined,
 > = JobDefinitionOptions<S, T, P, Context> &
-  (T extends JobTableName<S> ? { trigger: RowTrigger<S, T>; retention?: never }
-  : {
-      trigger: ScheduleTrigger | ManualTrigger;
-      onConflict?: SharedJobConflictPolicy;
-      /**
-       * History policy for manual and scheduled jobs. Cleanup preserves the current
-       * scheduling minute to prevent duplicate runs.
-       */
-      retention: JobRetention;
-    });
+  (T extends JobTableName<S> ? RowJobOptions<S, T> : NonRowJobOptions);
 
 /** Job definitions keyed by the names used in `jobs.start` and `on.after`. */
 export type JobsConfig<S = void, Context = undefined> = Record<
   string,
-  (
-    | { [T in JobTableName<S>]: Omit<JobDefinition<S, T, any, Context>, "params"> }[JobTableName<S>]
-    | Omit<JobDefinition<S, undefined, any, Context>, "params">
-  ) & { params?: ParamsSchema }
+  WithParamsSchema<
+    | { [T in JobTableName<S>]: JobDefinition<S, T, any, Context> }[JobTableName<S>]
+    | JobDefinition<S, undefined, any, Context>
+  >
 >;
+/* Apply Omit to each variant so scheduled jobs still require cron. */
+type WithParamsSchema<Job> =
+  Job extends unknown ? Omit<Job, "params"> & { params?: ParamsSchema } : never;
+
 /** Configures the job worker and the table that stores its runs. */
 export type JobsOptions<S = void, Context = undefined> = {
   definitions: JobsConfig<S, Context>;
@@ -201,22 +206,21 @@ export type JobsOptions<S = void, Context = undefined> = {
 };
 
 /** Infers a job's params and row while sharing the application's schema/context. */
-export const createJobDefiner = <S = void, Context = undefined>() =>
-  ((definition: unknown) => definition) as DefineJob<S, Context>;
+export const createJobDefiner =
+  <S = void, Context = undefined>(): DefineJob<S, Context> =>
+  <Definition>(definition: Definition) =>
+    definition;
 
 type DefineJob<S, Context> = {
   <T extends JobTableName<S>, const P extends ParamsSchema = {}>(
-    definition: JobDefinitionOptions<S, T, P, Context> & {
-      trigger: RowTrigger<S, T>;
-      retention?: never;
-    },
+    definition: JobDefinitionOptions<S, T, P, Context> & RowJobOptions<S, T>,
   ): JobDefinition<S, T, P, Context>;
   <
     const P extends ParamsSchema = {},
-    Trigger extends ScheduleTrigger | ManualTrigger = ScheduleTrigger | ManualTrigger,
+    Type extends NonRowJobOptions["type"] = NonRowJobOptions["type"],
   >(
-    definition: JobDefinition<S, undefined, P, Context> & { trigger: Trigger },
-  ): JobDefinition<S, undefined, P, Context> & { trigger: Trigger };
+    definition: JobDefinition<S, undefined, P, Context> & { type: Type },
+  ): JobDefinition<S, undefined, P, Context> & { type: Type };
 };
 
 export const jobControlStatuses: Record<JobControlOperation, readonly JobStatus[]> = {
@@ -225,14 +229,29 @@ export const jobControlStatuses: Record<JobControlOperation, readonly JobStatus[
   cancel: ["pending", "running"],
 };
 
-/** Controls the job linked to a row through its `jobIdColumn`. */
-export type JobControlOptions<S = void, Row extends AnyObject = AnyObject> = {
-  /** Identifies the source row. Supply all primary key columns. */
+/** Controls a row job by its primary key or its currently linked run. */
+export type JobControlOptions<S = void, Row extends AnyObject = AnyObject> = ExactlyOne<{
+  /** Supply all primary key columns. */
   row: AnyObject;
-  operation: JobControlOperation;
+  /** The caller must be able to read the run and its source row. */
+  rowJobId: string;
+}> & {
+  /** Recheck the action's row lookup against the locked source row. */
+  rowFilter?: JSONB.RowLookup["filter"];
   /** Prepares the operation in the same transaction. Preserve the row and its job ID. */
-  run?: (row: Row, dbx: DBTableHandlersFromSchema<S>) => MaybePromise<void>;
-};
+  run?: (
+    row: Row,
+    dbx: DBTableHandlersFromSchema<S>,
+    params: Record<string, JobValue>,
+  ) => MaybePromise<void>;
+} & (
+    | { operation: "cancel"; params?: never }
+    | {
+        operation: Exclude<JobControlOperation, "cancel">;
+        /** Supplied values override previous inputs on retry or rerun. */
+        params?: Record<string, JobValue>;
+      }
+  );
 /** Controls a manual job by run ID or starts a new run. */
 export type ManualJobControlOptions<S = void> = {
   /** Run to control. Omit only for a new `startOrRetry` request. */
@@ -262,7 +281,7 @@ export type Jobs = {
   get: (id: string, options?: { userId: string }) => Promise<Partial<JobRecord> | undefined>;
   /**
    * Enqueues a job by name. Row jobs require `options.row` with the primary key and must
-   * satisfy `trigger.when`. Authorize client calls through a published server function.
+   * satisfy `when`. Authorize client calls through a published server function.
    */
   start: (
     name: string,

@@ -1,9 +1,10 @@
-import { isEqual, type CommonSelect } from "prostgles-types";
+import { isEqual, jobsTableIdColumn, type CommonSelect } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
-import type { RowTrigger, RuntimeJobDefinition } from "./JobTypes";
+import type { JobsOptions, RowTrigger, RuntimeJobDefinition } from "./JobTypes";
 import { parseCronSchedule } from "./cronSchedule";
 import type { JobSchedule } from "./enqueueSchedules";
 import { getJobParams } from "./getJobParams";
+import { NULL_CHARACTER } from "./jobUtils";
 
 export const getJobDefinition = (jobs: Prostgles["opts"]["jobs"], name: string) => {
   const definition = jobs?.definitions[name] as RuntimeJobDefinition | undefined;
@@ -11,7 +12,7 @@ export const getJobDefinition = (jobs: Prostgles["opts"]["jobs"], name: string) 
   return definition;
 };
 
-export const getJobTableName = (jobs: Prostgles["opts"]["jobs"]) =>
+export const getJobTableName = (jobs: Pick<JobsOptions, "tableName"> | undefined) =>
   jobs?.tableName ?? "prostgles_jobs";
 
 export type DependentJobs = {
@@ -25,11 +26,11 @@ export const validateJobDefinitions = async (prostgles: Prostgles) => {
   const schedules: JobSchedule[] = [];
   const dependents = getDependentsByParent(definitions);
   for (const [name, job] of Object.entries(definitions)) {
-    const { trigger, runAs, concurrency, timeoutMs, retry } = job;
+    const { runAs, concurrency, timeoutMs, retry } = job;
     const { maxAttempts, maxStalledCount, delayMs } = retry ?? {};
     if (
       !name ||
-      name.includes("\0") ||
+      name.includes(NULL_CHARACTER) ||
       (concurrency !== undefined && !isPositiveInteger(concurrency)) ||
       (maxAttempts !== undefined && !isPositiveInteger(maxAttempts)) ||
       (maxStalledCount !== undefined &&
@@ -41,26 +42,31 @@ export const validateJobDefinitions = async (prostgles: Prostgles) => {
     ) {
       throw new Error(`Invalid job definition: ${name}`);
     }
-    if (trigger.type === "row") {
-      const { table } = resolveRowTrigger(prostgles, name, trigger);
-      if (
-        trigger.jobIdColumn !== undefined &&
-        !table.columns.some((c) => c.name === trigger.jobIdColumn && !c.is_pkey)
-      ) {
-        throw new Error(
-          `Invalid jobIdColumn for ${name}: expected an existing non-primary-key column`,
+    if (job.type === "row") {
+      const { table } = resolveRowTrigger(prostgles, name, job);
+      if (job.jobIdColumn !== undefined) {
+        const column = table.columns.find((c) => c.name === job.jobIdColumn && !c.is_pkey);
+        const jobsTable = prostgles.jobs.tableName;
+        const referencesJobId = column?.references?.some(
+          ({ ftable, cols, fcols }) =>
+            ftable === jobsTable && cols.length === 1 && fcols[0] === jobsTableIdColumn,
         );
+        if (!referencesJobId) {
+          throw new Error(
+            `Invalid jobIdColumn for ${name}: ${job.table}.${job.jobIdColumn} must be a non-primary-key column with a foreign key to ${jobsTable}.${jobsTableIdColumn}`,
+          );
+        }
       }
-      if (trigger.when) {
-        await table.find(trigger.when, { select: "", limit: 0 });
+      if (job.when) {
+        await table.find(job.when, { select: "", limit: 0 });
       }
-    } else if (trigger.type === "schedule") {
+    } else if (job.type === "schedule") {
       if (runAs === "user") {
         throw new Error(`Scheduled job ${name} cannot runAs user`);
       }
       schedules.push({
         name,
-        getOccurrence: parseCronSchedule(trigger),
+        getOccurrence: parseCronSchedule(job),
         lastOccurrence: undefined,
       });
     }
@@ -75,13 +81,13 @@ const isPositiveInteger = (value: number) => Number.isSafeInteger(value) && valu
 export const resolveRowTrigger = (
   prostgles: Prostgles,
   name: string,
-  trigger: RowTrigger<void, string>,
+  job: RowTrigger<void, string>,
 ) => {
-  const table = prostgles.dboBuilder.dboMap.get(trigger.table);
+  const table = prostgles.dboBuilder.dboMap.get(job.table);
   if (!table || table.isView || !table.columns.some((column) => column.is_pkey)) {
     throw new Error(`Invalid row trigger for ${name}: expected a table with a primary key`);
   }
-  const update = trigger.on?.update;
+  const update = job.on?.update;
   if (update === undefined || update === true) {
     return { table, changedFields: undefined };
   }
@@ -97,19 +103,19 @@ const getDependentsByParent = (
   definitions: NonNullable<Prostgles["opts"]["jobs"]>["definitions"],
 ) => {
   const dependents = new Map<string, DependentJobs>();
-  for (const [name, { trigger }] of Object.entries(definitions)) {
-    if (trigger.type !== "row" || !trigger.on?.after) {
+  for (const [name, job] of Object.entries(definitions)) {
+    if (job.type !== "row" || !job.on?.after) {
       continue;
     }
-    for (const [parentName, timing] of Object.entries(trigger.on.after)) {
-      const parent = definitions[parentName]?.trigger;
-      if (parent?.type !== "row" || parent.table !== trigger.table) {
+    for (const [parentName, timing] of Object.entries(job.on.after)) {
+      const parent = definitions[parentName];
+      if (parent?.type !== "row" || parent.table !== job.table) {
         throw new Error(
-          `Job ${name}: on.after requires a row job on ${trigger.table}, got ${parentName}`,
+          `Job ${name}: on.after requires a row job on ${job.table}, got ${parentName}`,
         );
       }
       const children: DependentJobs = dependents.get(parentName) ?? {
-        table: trigger.table,
+        table: job.table,
         childJobs: [],
         afterTreeJobs: [],
       };

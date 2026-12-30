@@ -411,8 +411,7 @@ export const getSyncUtilFunctions = ({
     syncBatch = async (from_synced: SyncBatchInfo["from_synced"]) => {
       let offset = 0,
         canContinue = true;
-      const limit = batch_size,
-        min_synced = from_synced ?? undefined;
+      const limit = batch_size;
 
       let inserted = 0,
         updated = 0,
@@ -423,7 +422,7 @@ export const getSyncUtilFunctions = ({
       // console.log("syncBatch", from_synced)
 
       while (canContinue) {
-        const clientData = await getClientData(min_synced, offset);
+        const clientData = await getClientData(from_synced, offset);
 
         if (clientData.length && (table_rules.insert || table_rules.update)) {
           const res = await upsertData(clientData, "client");
@@ -433,7 +432,7 @@ export const getSyncUtilFunctions = ({
         let serverData: AnyObject[] | undefined;
 
         try {
-          serverData = await getServerData(min_synced, offset);
+          serverData = await getServerData(from_synced, offset);
         } catch (e) {
           console.trace("sync getServerData err", e);
           throw " d";

@@ -1,6 +1,7 @@
-import { getFunctionInputSchema, getJSONBTSTypes, type FunctionInput } from "prostgles-types";
+import { getFunctionInputSchema, getJSONBTSTypes } from "prostgles-types";
 import type { TableSchema } from "../DboBuilder/DboBuilder";
 import type { ProstglesInitOptions } from "../ProstglesTypes";
+import type { ServerFunctionDefinition } from "../PublishParser/defineServerFunction";
 import { getServerFunctionReturnTypes } from "./getServerFunctionReturnTypes";
 
 export const getFunctionsTypescriptSchema = (
@@ -9,24 +10,17 @@ export const getFunctionsTypescriptSchema = (
     tsGeneratedTypesDir,
   }: Pick<ProstglesInitOptions, "tsGeneratedTypesFunctionsPath" | "tsGeneratedTypesDir">,
   tablesOrViews: TableSchema[],
-  resolvedFunctions: Map<
-    string,
-    {
-      input?: FunctionInput;
-      description?: string;
-    }
-  >,
+  resolvedFunctions: Map<string, ServerFunctionDefinition>,
 ) => {
   const functionReturnTypes =
     !resolvedFunctions.size || !tsGeneratedTypesFunctionsPath ?
       undefined
     : getServerFunctionReturnTypes(tsGeneratedTypesFunctionsPath, tsGeneratedTypesDir);
   const methodDefinitions = Array.from(resolvedFunctions.entries()).map(
-    ([name, functionDefinition]) => {
-      const input = functionDefinition.input;
+    ([name, { inputSchema }]) => {
       const argumentTypes =
-        input ?
-          `args: ${getJSONBTSTypes(tablesOrViews, getFunctionInputSchema(input), { strictUnions: true })}`
+        inputSchema ?
+          `args: ${getJSONBTSTypes(tablesOrViews, getFunctionInputSchema(inputSchema), { strictUnions: true })}`
         : "";
 
       const removeSemicolon = (v: string) =>

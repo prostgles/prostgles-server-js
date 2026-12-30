@@ -2,6 +2,7 @@ import { getKeys } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
 import type { TableConfig } from "../TableConfig/TableConfigTypes";
 import { jobTableConfig } from "./jobTableConfig";
+import { NULL_CHARACTER } from "./jobUtils";
 
 export const getJobTableConfig = (
   prostgles: Prostgles,
@@ -9,7 +10,7 @@ export const getJobTableConfig = (
 ): TableConfig | undefined => {
   if (!prostgles.opts.jobs) return tableConfig;
   const { tableName } = prostgles.jobs;
-  if (!tableName || Buffer.byteLength(tableName) > 50 || tableName.includes("\0")) {
+  if (!tableName || Buffer.byteLength(tableName) > 50 || tableName.includes(NULL_CHARACTER)) {
     throw new Error("Invalid jobs.tableName (expected 1-50 bytes)");
   }
   const configuredJobs = tableConfig?.[tableName];

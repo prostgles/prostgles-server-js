@@ -141,4 +141,4 @@ const indentLinesToString = (
   indentStr = " ",
 ) => indentLines(strArr, { numberOfSpaces, indentStr }).join(separator);
 export const getTableAliasAsName = (q: NewQuery) =>
-  !q.tableAlias ? q.table.escaped : asName(`${q.tableAlias.raw || ""}_${q.table.raw}`);
+  !q.tableAlias ? q.table.escaped : asName(`${q.tableAlias.raw}_${q.table.raw}`);

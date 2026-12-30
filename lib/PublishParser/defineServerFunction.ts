@@ -2,7 +2,7 @@ import type {
   AnyObject,
   DBSchema,
   FullFilter,
-  FunctionInput,
+  FunctionInputSchema,
   JSONBObjectTypeIfDefined,
   MaybePromise,
   SQLHandler,
@@ -67,7 +67,7 @@ export type ServerFunctionDefinition = {
   /**
    * Schema used to validate the caller's arguments. An array describes alternative input shapes.
    */
-  input?: FunctionInput;
+  inputSchema?: FunctionInputSchema;
   description?: string;
   /** Grants the handler direct server database access. By default `dbo` uses the caller's rules. */
   unrestrictedDbAccess?: true;
@@ -83,16 +83,16 @@ export type ServerFunctionContextMarker<S, SUser extends SessionUser, Context = 
   [serverFunctionContext]?: [S, SUser, [Context] extends [undefined] ? never : Context];
 };
 
-type DefineFunctionArgs<TInput extends FunctionInput | undefined, Context, Return> = {
+type DefineFunctionArgs<TInput extends FunctionInputSchema | undefined, Context, Return> = {
   /** Schema for the arguments passed to `run`. An array describes alternative input shapes. */
-  input?: TInput;
+  inputSchema?: TInput;
   description?: string;
   /** Handles the validated input and execution context. */
   run: (args: JSONBObjectTypeIfDefined<TInput>, context: Context) => MaybePromise<Return>;
 };
 
 export function defineFunction<
-  const TInput extends FunctionInput | undefined = undefined,
+  const TInput extends FunctionInputSchema | undefined = undefined,
   S = void,
   SUser extends SessionUser = SessionUser,
   Return = unknown,
@@ -104,7 +104,7 @@ export function defineFunction<
 ): typeof args & ServerFunctionContextMarker<S, SUser, Context>;
 
 export function defineFunction<
-  const TInput extends FunctionInput | undefined = undefined,
+  const TInput extends FunctionInputSchema | undefined = undefined,
   S = void,
   SUser extends SessionUser = SessionUser,
   Return = unknown,

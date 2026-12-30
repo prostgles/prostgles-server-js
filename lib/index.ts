@@ -29,6 +29,7 @@ export const createProstgles = <
 export * from "./PublishParser/defineServerFunction";
 export { createJobDefiner } from "./Jobs/JobTypes";
 export { createJobControlFunctionDefiner } from "./Jobs/createJobControlFunctionDefiner";
+export { getJobTableActions } from "./Jobs/getJobTableActions";
 export type {
   JobsConfig,
   JobsOptions,
