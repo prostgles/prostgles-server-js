@@ -8,7 +8,6 @@ import { QueryAccessError } from "../QueryAccessError";
 import { asValue } from "../../PubSubManager/PubSubManagerUtils";
 import { parseFunction } from "../QueryBuilder/Functions/parseFunction";
 import { asNameAlias } from "../../utils/asNameAlias";
-import { parseFilterRightValue } from "../../Filtering/parseFilterRightValue";
 import { getInFilterCondition } from "../../Filtering/getInFilterCondition";
 
 const allowedComparators = FILTER_OPERANDS; //[">", "<", "=", "<=", ">=", "<>", "!="]
@@ -117,9 +116,7 @@ export const parseComplexFilter = ({
     let rightVal =
       isObject(rightFilterOrValue) ?
         getFuncQuery(rightFilterOrValue).query
-      : parseFilterRightValue(rightFilterOrValue, {
-          selectItem: undefined,
-        });
+      : asValue(rightFilterOrValue);
     if (maybeValidComparator === "$between" || maybeValidComparator === "$notBetween") {
       if (!Array.isArray(rightVal) || rightVal.length !== 2) {
         throw "Between filter expects an array of two values";

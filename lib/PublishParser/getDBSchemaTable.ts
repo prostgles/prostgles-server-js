@@ -1,6 +1,7 @@
 import { getObjectEntries, includes, type DBSchemaTable } from "prostgles-types";
 import type { AuthClientRequest, AuthResultWithSID } from "../Auth/AuthTypes";
 import { getErrorAsObject } from "../DboBuilder/dboBuilderUtils";
+import { getClientTableSchema } from "../DboBuilder/getColumns";
 import type { TableHandler } from "../DboBuilder/TableHandler/TableHandler";
 import { TABLE_METHODS } from "../Prostgles";
 import type { ParsedTableRule, PermissionScope, PublishParser } from "./PublishParser";
@@ -19,17 +20,11 @@ export const getDBSchemaTable = async (
   if (getObjectEntries(parsedTableRule).every(([_ruleName, ruleOptions]) => !ruleOptions)) {
     throw new Error("At least one of the rules must be defined for " + tableName);
   }
-  const info = await tableHandler.getInfo(undefined, undefined, undefined, parsedTableRule, {
-    ...clientReq,
-    isRemoteRequest: {
-      clientInfo,
-    },
-  });
-  const columns = await tableHandler.getColumns(undefined, undefined, undefined, parsedTableRule, {
-    ...clientReq,
+  const tableSchema = await getClientTableSchema(tableHandler, parsedTableRule, {
+    clientReq,
     isRemoteRequest: { clientInfo },
   });
-  const allowedCommands = getAllowedTableMethods(info);
+  const allowedCommands = getAllowedTableMethods(tableSchema);
   for (const method of allowedCommands) {
     if (method === "getInfo" || method === "getColumns") {
       continue;
@@ -68,9 +63,5 @@ export const getDBSchemaTable = async (
     }
   }
 
-  return {
-    ...info,
-    name: tableHandler.name,
-    columns,
-  } satisfies DBSchemaTable;
+  return tableSchema;
 };

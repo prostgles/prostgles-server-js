@@ -452,6 +452,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
       await t.test("validates jobs after onMount and again on refresh", async (t) => {
         const validationDatabase = `${database}_validation`;
         const invocationsTableName = "function_invocations";
+        const documents = "job_validation_documents";
         await parentDb.none(`CREATE DATABASE ${validationDatabase}`);
         let contextsCreated = 0;
         const delegatedRuns = new Map<
@@ -459,6 +460,11 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           { runId: string; signal: AbortSignal; delegatedJobId: string }
         >();
         const validationJobs = {
+          readDocument: createJobDefiner()({
+            type: "row",
+            table: documents,
+            run: ({ row }) => Promise.resolve(row),
+          }),
           retry: createJobDefiner()({
             type: "manual",
             retention: "forever",
@@ -529,6 +535,7 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           },
           tableConfig: {
             users,
+            [documents]: { columns: { id: "JSONB PRIMARY KEY" } },
             job_validation_setup: {
               columns: { id: "serial PRIMARY KEY", job_id: "UUID" },
               constraints: {
@@ -583,6 +590,18 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           result = await prgl.init(() => {}, { type: "init" });
           assert.equal(contextsCreated, 1);
           const initialized = result;
+          await t.test("row jobs preserve JSONB key types from start to execution", async () => {
+            await initialized.sql(`INSERT INTO ${documents} VALUES ('"123"'), ('123'), ('null')`);
+            for (const id of ["123", null]) {
+              const row = { id };
+              const { jobId } = await initialized.jobs.start("readDocument", {}, { row });
+              await eventually(async () => !!(await initialized.jobs.get(jobId))?.finished_at);
+              const job = await initialized.jobs.get(jobId);
+              assert.equal(job?.status, "succeeded");
+              assert.deepEqual(job.target_row_pkey, row);
+              assert.deepEqual(job.output, row);
+            }
+          });
           const invocations = initialized.db[invocationsTableName]!;
           /* Rejected updates must leave the published control usable by the next client. */
           const liveFunctions = prgl.opts.functions!;

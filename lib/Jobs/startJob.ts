@@ -4,7 +4,7 @@ import type { Prostgles } from "../Prostgles";
 import { enqueueJob } from "./enqueueJob";
 import { getJobDefinition } from "./getJobDefinition";
 import type { JobRecord, JobTransaction, JobValue } from "./JobTypes";
-import { getJobPrimaryKeyNames, matchesJobTriggerCondition } from "./jobUtils";
+import { getJobRowFilter, matchesJobTriggerCondition } from "./jobUtils";
 
 export const startJob = async (
   prostgles: Prostgles,
@@ -29,16 +29,11 @@ export const startJob = async (
   if (!rowTable) {
     throw new Error(`Job source table not found: ${job.table}`);
   }
-  const primaryKeys = getJobPrimaryKeyNames(rowTable);
-  const rowLookup = options.row;
-  if (!rowLookup || !primaryKeys.length || primaryKeys.some((key) => rowLookup[key] == null)) {
-    throw new Error("Job row primary key is unavailable");
-  }
-  const filter = Object.fromEntries(primaryKeys.map((key) => [key, { $eq: rowLookup[key] }]));
+  const filter = getJobRowFilter(rowTable, options.row);
   /* Lock the target row before enqueueing, matching automatic row triggers. */
   const row = await rowTable.findOne(filter, { forUpdate: true });
   if (!row) throw new Error("Job row is unavailable");
-  const targetRowPkey = pickKeys(row, primaryKeys) as JobRecord["target_row_pkey"];
+  const targetRowPkey: JobRecord["target_row_pkey"] = pickKeys(row, rowTable.primaryKey);
   if (!(await matchesJobTriggerCondition(rowTable, targetRowPkey, job.when))) {
     throw new Error("Job row does not satisfy its trigger condition");
   }

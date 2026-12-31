@@ -7,7 +7,7 @@ import type { TableHooks } from "../TableHooks/TableHooks";
 import { enqueueJob } from "./enqueueJob";
 import { resolveRowTrigger } from "./getJobDefinition";
 import type { JobRecord } from "./JobTypes";
-import { getJobPrimaryKeyNames, matchesJobTriggerCondition } from "./jobUtils";
+import { matchesJobTriggerCondition } from "./jobUtils";
 
 export const getJobTableHooks = (
   prostgles: Prostgles,
@@ -43,8 +43,7 @@ export const getJobTableHooks = (
         if (!transaction) {
           throw new Error("Job hooks require a transaction");
         }
-        const primaryKeyNames = getJobPrimaryKeyNames(table);
-        const targetRowPkey = pickKeys(row, primaryKeyNames) as JobRecord["target_row_pkey"];
+        const targetRowPkey: JobRecord["target_row_pkey"] = pickKeys(row, table.primaryKey);
         if (!(await matchesJobTriggerCondition(table, targetRowPkey, job.when))) {
           return;
         }

@@ -22,7 +22,9 @@ import type { ViewHandler } from "prostgles-server/dist/DboBuilder/ViewHandler/V
 import type { DB } from "prostgles-server/dist/Prostgles";
 import {
   CHANNELS,
+  getRowActionArgs,
   getRowActions,
+  getRowLookupValue,
   ROW_ACTIONS_COLUMN,
   type AnyObject,
   type ClientSchema,
@@ -832,6 +834,14 @@ export const testClientSchemaTypes = async (db: DB) => {
               const guest = await instance.getClientDBHandlers({ userId: "user-guest" }, undefined);
               for (const client of [handlers, guest]) {
                 const actions = getRowActions(client.clientMethods, table);
+                const rowAction = actions.find(({ methodName }) => methodName === "alwaysAction");
+                assert(rowAction);
+                const args = getRowActionArgs({ action: rowAction, row: visible, table });
+                assert.deepEqual(args, { row: { id: visible.id } });
+                assert.throws(
+                  () => getRowLookupValue({ body: visible.body }, table.columns),
+                  /primary key/,
+                );
                 assert.deepEqual(
                   actions.map(({ methodName, argName }) => [methodName, argName]),
                   [
@@ -890,9 +900,9 @@ export const testClientSchemaTypes = async (db: DB) => {
                 const before = lookupCalls;
                 assert.equal(
                   await run({
-                    row: { id: visible.id },
+                    ...args,
                     value: visible.id,
-                    rows: [{ id: visible.id }],
+                    rows: [{ id: visible.id, body: "stale" }],
                     values: [visible.id],
                     table: tableName,
                     column: { table: tableName, column: "id" },
@@ -900,6 +910,8 @@ export const testClientSchemaTypes = async (db: DB) => {
                   before + 1,
                 );
                 for (const input of [
+                  { row: { body: visible.body } },
+                  { row: { id: { $ne: null } } },
                   { row: { id: hidden.id } },
                   { value: hidden.id },
                   { rows: [{ id: visible.id }, { id: hidden.id }] },
@@ -919,22 +931,22 @@ export const testClientSchemaTypes = async (db: DB) => {
                   );
                 }
               }
-              const scoped = await instance.getClientDBHandlers(
-                { userId: "user-guest" },
-                {
-                  tables: { [tableName]: { select: true } },
-                  methods: { alwaysAction: true },
-                },
-              );
-              assert.deepEqual(
-                await scoped.clientDb[tableName]!.findOne!(
-                  { id: visible.id },
-                  { select: { [ROW_ACTIONS_COLUMN]: 1 } },
-                ),
-                {
-                  [ROW_ACTIONS_COLUMN]: ["alwaysAction"],
-                },
-              );
+              for (const canReadKey of [true, false]) {
+                const scoped: typeof guest = await instance.getClientDBHandlers(
+                  { userId: "user-guest" },
+                  {
+                    tables: { [tableName]: { select: canReadKey ? true : { fields: ["body"] } } },
+                    methods: { alwaysAction: true },
+                  },
+                );
+                assert.deepEqual(
+                  await scoped.clientDb[tableName]!.findOne!(
+                    { body: visible.body },
+                    { select: { [ROW_ACTIONS_COLUMN]: 1 } },
+                  ),
+                  { [ROW_ACTIONS_COLUMN]: canReadKey ? ["alwaysAction"] : [] },
+                );
+              }
               assert.deepEqual(
                 await instance.db[tableName]!.findOne!(
                   { id: visible.id },

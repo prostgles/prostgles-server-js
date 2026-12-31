@@ -7,7 +7,7 @@ import type {
   SubscriptionChannels,
   SubscriptionHandler,
 } from "prostgles-types";
-import { asName, isObject, postgresToTsType } from "prostgles-types";
+import { asName, getPrimaryKeyColumnNames, isObject, postgresToTsType } from "prostgles-types";
 import type { TableEvent } from "../../Logging";
 import type { DB } from "../../Prostgles";
 import type { ColumnJoin } from "../../ProstglesTypes";
@@ -43,6 +43,7 @@ export class ViewHandler {
   name: string;
   escapedName: string;
   columns: TableSchema["columns"];
+  readonly primaryKey: readonly string[];
   columnsForTypes: ColumnInfo[];
   column_names: string[];
   columnSet: Set<string>;
@@ -93,6 +94,7 @@ export class ViewHandler {
     this.name = tableOrViewInfo.escaped_identifier;
     this.escapedName = tableOrViewInfo.escaped_identifier;
     this.columns = tableOrViewInfo.columns;
+    this.primaryKey = getPrimaryKeyColumnNames(this.columns);
     /* cols are sorted by name to reduce .d.ts schema rewrites */
     this.columnsForTypes = tableOrViewInfo.columns
       .slice(0)

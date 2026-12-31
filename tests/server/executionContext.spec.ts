@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import type { Pool } from "pg";
 import { as, ParameterizedQuery, PreparedStatement } from "pg-promise";
+import { getRowLookupValue, ROW_ACTIONS_COLUMN } from "prostgles-types";
 import {
   AUDIT_INVOCATION_JOIN_NAME,
   createProstgles,
@@ -23,6 +24,7 @@ export const testExecutionContext = async (db: DB) => {
     const aliceId = randomUUID();
     const bobId = randomUUID();
     const records = "records";
+    const documents = "documents";
     const events = "events";
     const noKey = "no_key";
     const auditTable = "execution_history";
@@ -41,6 +43,7 @@ export const testExecutionContext = async (db: DB) => {
     const nonAuditedWorkflowStarted = createDeferred<ExecutionContext>();
     const finishNonAuditedWorkflow = createDeferred<void>();
     let publishRawSQL = true;
+    let publishRawSQLCalls = 0;
     let readExecution: () => ExecutionContext | undefined = () => undefined;
     let readOtherExecution: () => ExecutionContext | undefined = () => undefined;
     let transaction: DBHandlerServerInternal | undefined;
@@ -61,6 +64,10 @@ export const testExecutionContext = async (db: DB) => {
         CREATE SCHEMA ${schema};
         CREATE TABLE ${schema}.${records} (tenant INTEGER, id INTEGER, slug TEXT UNIQUE, PRIMARY KEY (tenant, id));
         INSERT INTO ${schema}.${records} VALUES (1, 2, 'first'), (1, 3, 'second');
+        CREATE TABLE ${schema}.${documents} (id JSONB, tags TEXT[], PRIMARY KEY (id, tags));
+        INSERT INTO ${schema}.${documents} VALUES
+          ('{"$ne":null}', '{}'), ('[1, {"nested":true}]', '{a,b}'),
+          ('null', '{}'), ('"null"', '{}'), ('"text"', '{}');
         CREATE TABLE ${schema}.${events} (id SERIAL PRIMARY KEY, value TEXT);
         CREATE TABLE ${schema}.${noKey} (value TEXT);
         INSERT INTO ${schema}.${noKey} VALUES ('keyless'), ('first value'), ('second value');
@@ -73,16 +80,29 @@ export const testExecutionContext = async (db: DB) => {
         schemaFilter: { [schema]: 1 as const },
         transactions: true,
         publish: "*" as const,
-        publishRawSQL: ({ user }: { user?: { id: string } }) =>
-          Promise.resolve(publishRawSQL && user?.id === aliceId),
+        publishRawSQL: ({ user }: { user?: { id: string } }) => {
+          publishRawSQLCalls++;
+          return Promise.resolve(publishRawSQL && user?.id === aliceId);
+        },
         auth: {
           getUser: () => undefined,
           findUser: () => ({ id: aliceId, type: "default" }),
         },
         onReady: () => {},
       };
+      const modifiedTables: string[] = [];
       other = await createProstgles()({
         ...options,
+        modifyClientSchema: (table) => {
+          modifiedTables.push(table.name);
+          if (table.name !== records) {
+            return table;
+          }
+          const columns = table.columns
+            .filter(({ name }) => name !== "tenant")
+            .map((column) => (column.name === "slug" ? { ...column, is_pkey: true } : column));
+          return { ...table, columns };
+        },
         createContext: ({ getExecution }) => {
           readOtherExecution = getExecution;
           return undefined;
@@ -92,6 +112,17 @@ export const testExecutionContext = async (db: DB) => {
             userFilter: {},
             functions: {
               read: { run: () => readOtherExecution() },
+              readKeys: defineFunction({
+                inputSchema: { rows: { type: "RowLookup[]", table: documents } },
+                run: (args) => args,
+              }),
+              readRecord: defineFunction({
+                inputSchema: {
+                  row: { type: "RowLookup", table: records },
+                  value: { type: "ValueLookup", table: records, column: "id", optional: true },
+                },
+                run: (args) => args,
+              }),
               workflow: {
                 run: async () => {
                   const execution = readOtherExecution();
@@ -104,8 +135,70 @@ export const testExecutionContext = async (db: DB) => {
           },
         },
       });
-      /* A running execution permits raw SQL when audit is disabled, but expires with its root. */
       const nonAuditedClient = await other.getClientDBHandlers({ userId: aliceId }, undefined);
+      assert.deepEqual(
+        modifiedTables.sort(),
+        [records, documents, events, noKey].sort(),
+        "modifyClientSchema must run once per published table",
+      );
+      /* JSONB and array keys must be matched literally, even when they look like filters. */
+      const readKeys = nonAuditedClient.clientMethods.readKeys!;
+      const documentTable = nonAuditedClient.clientDb[documents]!;
+      const documentColumns = await documentTable.getColumns!();
+      const rows = [
+        { id: { $ne: null }, tags: [] },
+        { id: [1, { nested: true }], tags: ["a", "b"] },
+        { id: null, tags: [] },
+        { id: "null", tags: [] },
+        { id: "text", tags: [] },
+      ];
+      const keys = rows.map((row) => getRowLookupValue(row, documentColumns));
+      const inputRows = keys.map((key) => ({ ...key, extra: "passed through" }));
+      assert.deepEqual(await readKeys.run({ rows: inputRows }), { rows: inputRows });
+      await assert.rejects(readKeys.run({ rows: [{ id: { $ne: 1 }, tags: [] }] }), /existing row/);
+      /* Ordinary equality filters keep accepting serialized JSON. */
+      for (const filter of [
+        { id: { $eq: "null" } },
+        { "id.$eq": "null" },
+        { id: { "=": "null" } },
+      ]) {
+        assert.deepEqual(await documentTable.find!(filter), [{ id: null, tags: [] }]);
+      }
+      /* A schema hook cannot substitute slug for tenant in the primary key. */
+      const selectActions = { [ROW_ACTIONS_COLUMN]: 1 } as const;
+      await assert.rejects(
+        nonAuditedClient.clientMethods.readRecord!.run({ row: { id: 2, slug: "first" } }),
+        /primary key/,
+      );
+      assert.deepEqual(
+        await nonAuditedClient.clientDb[records]!.findOne!({}, { select: selectActions }),
+        { [ROW_ACTIONS_COLUMN]: [] },
+      );
+
+      /* An optional lookup cannot make up for a masked or unfilterable required key. */
+      await other.update({
+        modifyClientSchema: undefined,
+        publish: {
+          [documents]: { select: { fields: "*", filterFields: ["id"] } },
+          [records]: {
+            select: [{ fields: ["id"] }, { fields: ["tenant"], forcedFilter: { id: 2 } }],
+          },
+        },
+      });
+      const restricted = await other.getClientDBHandlers({ userId: aliceId }, undefined);
+      await assert.rejects(restricted.clientMethods.readKeys!.run({ rows: keys }), /primary key/);
+      assert.deepEqual(
+        await restricted.clientDb[records]!.find!(
+          {},
+          { select: { id: 1, ...selectActions }, orderBy: "id" },
+        ),
+        [
+          { id: 2, [ROW_ACTIONS_COLUMN]: ["readRecord"] },
+          { id: 3, [ROW_ACTIONS_COLUMN]: [] },
+        ],
+      );
+
+      /* A running execution permits raw SQL when audit is disabled, but expires with its root. */
       const nonAuditedWorkflow = nonAuditedClient.clientMethods.workflow!.run();
       const nonAuditedExecution = await nonAuditedWorkflowStarted.promise;
       let nonAuditedProxy: typeof nonAuditedClient;
@@ -115,10 +208,12 @@ export const testExecutionContext = async (db: DB) => {
           { allowSql: true },
         );
         assert.equal(nonAuditedProxy.clientSchema.rawSQL, true);
+        const callsBeforeQuery = publishRawSQLCalls;
         assert.deepEqual(
           await nonAuditedProxy.clientSql("SELECT 1 AS value", undefined, { returnType: "rows" }),
           [{ value: 1 }],
         );
+        assert.equal(publishRawSQLCalls, callsBeforeQuery + 1);
       } finally {
         finishNonAuditedWorkflow.resolve();
         await nonAuditedWorkflow;
@@ -217,7 +312,7 @@ export const testExecutionContext = async (db: DB) => {
                   { lookup: { type: "ValueLookup", table: noKey, column: "value" } },
                   { lookup: "string" },
                   { row: { type: "RowLookup", table: records } },
-                  { row: { type: "RowLookup", table: noKey } },
+                  { keylessRow: { type: "RowLookup", table: noKey } },
                   {
                     tenantRow: {
                       type: "RowLookup",
@@ -343,7 +438,6 @@ export const testExecutionContext = async (db: DB) => {
                 inputSchema: {
                   rows: { type: "RowLookup[]", table: records },
                   slug: { type: "ValueLookup", table: records, column: "slug" },
-                  keylessRow: { type: "RowLookup", table: noKey },
                   values: { type: "ValueLookup[]", table: noKey, column: "value" },
                   fail: "boolean",
                 },
@@ -435,18 +529,32 @@ export const testExecutionContext = async (db: DB) => {
           /Audit protection/,
         );
       }
-      /* The records lookup rejects this column, so the invocation references only the no_key row. */
-      const row = { value: "keyless" };
-      const rowExecution = (await alice.clientMethods.readLookup!.run({ row })) as ExecutionContext;
+      /* A unique column cannot substitute for the full primary key. */
+      const recordKey = { tenant: 1, id: 2 };
+      const rowExecution = (await alice.clientMethods.readLookup!.run({
+        row: recordKey,
+      })) as ExecutionContext;
       assert.deepEqual(getFunctionInvocation(rowExecution.invocations[0]).relatedRecords, [
-        { argName: "row", tableName: noKey, rowPart: row },
+        { argName: "row", tableName: records, rowPart: recordKey },
       ]);
-      await assert.rejects(alice.clientMethods.readLookup!.run({ row: { value: "missing" } }));
+      for (const row of [
+        {},
+        { id: 2 },
+        { slug: "first" },
+        { ...recordKey, id: { $ne: null } },
+        { tenant: null, id: 2 },
+        { tenant: 1, id: 99 },
+      ]) {
+        await assert.rejects(alice.clientMethods.readLookup!.run({ row }));
+      }
+      await assert.rejects(
+        alice.clientMethods.readLookup!.run({ keylessRow: { value: "keyless" } }),
+      );
       await assert.rejects(alice.clientMethods.readLookup!.run({ lookup: "keyless", id: 1 }));
       /* A missing user.tenant only prevents the tenant-scoped variant from matching. */
       await assert.doesNotReject(alice.clientMethods.readLookup!.run({ id: 2 }));
       await assert.rejects(
-        alice.clientMethods.readLookup!.run({ tenantRow: { id: 2 } }),
+        alice.clientMethods.readLookup!.run({ tenantRow: recordKey }),
         /Context property "tenant" not found/,
       );
       /* Only the three calls that reached the function body started an invocation. */
@@ -533,12 +641,15 @@ export const testExecutionContext = async (db: DB) => {
         /is not running/,
       );
       const input = {
-        rows: [{ tenant: 1, id: 2, slug: "first" }, { tenant: 1, id: 3 }, { slug: "first" }],
+        rows: [recordKey, { tenant: 1, id: 3 }],
         slug: "second",
-        keylessRow: { value: "keyless" },
         values: ["first value", "second value"],
         fail: false,
       };
+      await assert.rejects(
+        alice.clientMethods.outer!.run({ ...input, rows: [recordKey, { id: 3 }] }),
+        /primary key/,
+      );
       const results = await Promise.all(
         [alice, bob].map(
           async (handlers) =>
@@ -633,11 +744,9 @@ export const testExecutionContext = async (db: DB) => {
           { ...root, invocations: [outerInvocation] },
         );
         assert.deepEqual(getFunctionInvocation(execution.invocations[0]).relatedRecords, [
-          { argName: "rows", tableName: records, rowPart: { tenant: 1, id: 2, slug: "first" } },
+          { argName: "rows", tableName: records, rowPart: recordKey },
           { argName: "rows", tableName: records, rowPart: { tenant: 1, id: 3 } },
-          { argName: "rows", tableName: records, rowPart: { slug: "first" } },
           { argName: "slug", tableName: records, rowPart: { slug: "second" } },
-          { argName: "keylessRow", tableName: noKey, rowPart: { value: "keyless" } },
           { argName: "values", tableName: noKey, rowPart: { value: "first value" } },
           { argName: "values", tableName: noKey, rowPart: { value: "second value" } },
         ]);
@@ -828,7 +937,11 @@ export const testExecutionContext = async (db: DB) => {
       /* Publishing an audited table does not grant access to invocation history. */
       await created.update({
         publish: [
-          { name: "ReaderSchema", userTypes: ["default"], publish: { [events]: { select: "*" } } },
+          {
+            name: "ReaderSchema",
+            userTypes: ["default"],
+            publish: { [events]: { select: "*" }, [records]: { select: { fields: ["id"] } } },
+          },
           {
             name: "AuditorSchema",
             userTypes: ["admin"],
@@ -844,8 +957,28 @@ export const testExecutionContext = async (db: DB) => {
         declare const calls: AuditorSchema["${invocationsTableName}"];
         const readOnly: never = calls.insertColumns;
         declare const read: GeneratedFunctionSchema["readLookup"];
+        import type { JSONB } from "prostgles-types";
+        type KeyOfTable<T extends string> = JSONB.GetSchemaTypeWithDBSchema<
+          { type: "RowLookup"; table: T }, DBGeneratedSchema
+        >;
+        const key: KeyOfTable<"records"> = { tenant: 1, id: 2, slug: "first" };
+        /* @ts-expect-error Generic row lookups also require the complete key. */
+        const partial: KeyOfTable<"records"> = { id: 2 };
+        /* @ts-expect-error An insert default does not make the key optional. */
+        const missingId: KeyOfTable<"events"> = {};
+        /* @ts-expect-error Keyless tables have no valid lookup value. */
+        const keyless: KeyOfTable<"no_key"> = { value: "keyless" };
         read({ id: 1 });
         read({ lookup: "keyless" });
+        read({ row: { tenant: 1, id: 2 } });
+        /* @ts-expect-error Both columns of the primary key are required. */
+        read({ row: { id: 2 } });
+        read({ row: { tenant: 1, id: 2, slug: "first" } });
+        /* @ts-expect-error A keyless table cannot be referenced by a row lookup. */
+        read({ keylessRow: { value: "keyless" } });
+        type LookupRows = Parameters<GeneratedFunctionSchema["outer"]>[0]["rows"];
+        /* @ts-expect-error Every element must include the full primary key. */
+        const incompleteRows: LookupRows = [{ tenant: 1, id: 2 }, { id: 3 }];
         const mixed = { id: 1, lookup: "keyless" };
         /* @ts-expect-error Mixing keys from different input variants is invalid. */
         read(mixed);
@@ -853,6 +986,10 @@ export const testExecutionContext = async (db: DB) => {
       );
       const denied = await created.getClientDBHandlers({ userId: aliceId }, undefined);
       assert.equal(denied.clientDb[invocationsTableName], undefined);
+      /* Hiding tenant must not turn id into a single-column primary key. */
+      const columns = await denied.clientDb[records]!.getColumns!();
+      assert.throws(() => getRowLookupValue(recordKey, columns), /primary key/);
+      await assert.rejects(denied.clientMethods.readLookup!.run({ row: { id: 2 } }));
       await assert.rejects(wildcardHistory.find!(), {
         message: /disallowed table/,
       });

@@ -18,10 +18,14 @@ export const getFunctionsTypescriptSchema = (
     : getServerFunctionReturnTypes(tsGeneratedTypesFunctionsPath, tsGeneratedTypesDir);
   const methodDefinitions = Array.from(resolvedFunctions.entries()).map(
     ([name, { inputSchema }]) => {
-      const argumentTypes =
+      const inputType =
         inputSchema ?
-          `args: ${getJSONBTSTypes(tablesOrViews, getFunctionInputSchema(inputSchema), { strictUnions: true })}`
+          getJSONBTSTypes(tablesOrViews, getFunctionInputSchema(inputSchema), {
+            strictUnions: true,
+          })
         : "";
+      const argumentTypes =
+        inputType ? `args:${inputType.startsWith("\n") ? "" : " "}${inputType}` : "";
 
       const removeSemicolon = (v: string) =>
         v.trim().endsWith(";") ? v.trim().slice(0, -1) : v.trim();
@@ -32,7 +36,7 @@ export const getFunctionsTypescriptSchema = (
     },
   );
   if (methodDefinitions.length) {
-    return ["\n", `export type GeneratedFunctionSchema = { `, ...methodDefinitions, `}`].join("\n");
+    return ["\n", `export type GeneratedFunctionSchema = {`, ...methodDefinitions, `}`].join("\n");
   } else {
     return "export type GeneratedFunctionSchema = Record<string, never>;";
   }

@@ -2,7 +2,7 @@ import { type TableInfo as TInfo } from "prostgles-types/dist";
 import type { ParsedTableRule } from "../../PublishParser/PublishParser";
 import type { LocalParams } from "../DboBuilder";
 import { getRawInfo } from "./getRawInfo";
-import { getRawColumns } from "../getColumns";
+import { getClientTableSchema } from "../getColumns";
 import type { ViewHandler } from "./ViewHandler";
 
 export async function getInfo(
@@ -13,26 +13,16 @@ export async function getInfo(
   tableRules?: ParsedTableRule,
   localParams?: LocalParams,
 ): Promise<TInfo> {
-  const tableInfo = getRawInfo.call(this, lang, tableRules, localParams);
   await this._log({
     command: "getInfo",
     localParams,
     data: { lang },
     duration: 0,
   });
-  const modifyClientSchema = this.dboBuilder.prostgles.opts.modifyClientSchema;
-  if (!modifyClientSchema) return tableInfo;
-
-  const modifiedTableSchema = await modifyClientSchema(
-    {
-      name: this.name,
-      ...tableInfo,
-      columns: await getRawColumns.call(this, lang, undefined, tableRules, localParams),
-    },
-    this.config,
-    localParams?.isRemoteRequest?.clientInfo,
-    this.dboBuilder.prostgles.resolvedAuditConfig,
-  );
-  const { columns, name, ...rest } = modifiedTableSchema;
-  return rest;
+  if (!this.dboBuilder.prostgles.opts.modifyClientSchema) {
+    return getRawInfo.call(this, lang, tableRules, localParams);
+  }
+  const schema = await getClientTableSchema(this, tableRules, localParams, lang);
+  const { columns: _columns, name: _name, ...info } = schema;
+  return info;
 }

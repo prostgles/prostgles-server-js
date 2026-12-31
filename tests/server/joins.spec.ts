@@ -960,6 +960,8 @@ export const testJoins = async (db: DB) => {
       /* Selecting the view works even though probing its underlying table is forbidden. */
       assert.deepEqual(await instance.db.a_restricted_view!.find!(), [{ id: 3 }]);
       await context.test("a partial primary key uses all comparable view columns", async () => {
+        const columns = await instance.db.tenant_stations!.getColumns!();
+        assert(columns.every((column) => !column.is_pkey));
         const rows = await instance.db.tenant_station_labels!.find!(
           { name: "Origin" },
           { select: { station: { $leftJoin: "tenant_stations", select: { name: 1 } } } },

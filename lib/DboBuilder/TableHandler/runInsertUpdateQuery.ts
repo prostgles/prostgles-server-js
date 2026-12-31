@@ -227,9 +227,7 @@ export const runInsertUpdateQuery = async (args: RunInsertUpdateQueryArgs) => {
   }
   if (returningRows && rowsBeforeHooks) {
     const returningExpressions = returningSelectItems.filter((item) => item.type !== "column");
-    const primaryKeyNames = tableHandler.columns
-      .filter((column) => column.is_pkey)
-      .map((column) => column.name);
+    const primaryKeyNames = tableHandler.primaryKey;
     for (const [index, row] of tableRows.entries()) {
       const previousRow = rowsBeforeHooks[index];
       if (!previousRow) throw new Error("Row before hooks is missing");

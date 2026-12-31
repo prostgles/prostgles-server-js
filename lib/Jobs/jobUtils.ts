@@ -1,4 +1,4 @@
-import { getSerialisableError } from "prostgles-types";
+import { getPrimaryKeyFilter, getSerialisableError } from "prostgles-types";
 import type { TableHandler } from "../DboBuilder/TableHandler/TableHandler";
 import {
   jobControlStatuses,
@@ -10,14 +10,19 @@ import {
 
 export const NULL_CHARACTER = "\0";
 
-export const getJobPrimaryKeyNames = (table: TableHandler) =>
-  table.columns.filter((column) => column.is_pkey).map((column) => column.name);
+export const getJobRowFilter = (table: TableHandler, row: unknown) => {
+  const filter = getPrimaryKeyFilter(row, table.columns);
+  if (!filter) {
+    throw new Error("Job row primary key is unavailable");
+  }
+  return filter;
+};
 
 export const matchesJobTriggerCondition = async (
   table: TableHandler,
   targetRowPkey: JobRecord["target_row_pkey"],
   when: RowTrigger<void, string>["when"],
-) => !when || !!(await table.findOne({ $and: [targetRowPkey, when] }));
+) => !when || !!(await table.findOne({ $and: [getJobRowFilter(table, targetRowPkey), when] }));
 
 export const assertJobControlStatus = (job: JobRecord, operation: JobControlOperation) => {
   const allowedStatuses = jobControlStatuses[operation];

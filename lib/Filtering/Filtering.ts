@@ -8,7 +8,7 @@ import {
   isDefined,
   isEmpty,
 } from "prostgles-types";
-import { pgp } from "../DboBuilder/DboBuilderTypes";
+import { asValue } from "../PubSubManager/PubSubManagerUtils";
 import { type SelectItemValidated } from "../DboBuilder/QueryBuilder/QueryBuilder";
 import { getFilterItemCondition } from "./getFilterItemCondition";
 
@@ -64,8 +64,6 @@ export const parseFilterItem = (
   const makeError = (msg: string): never => {
     throw `${msg}: ${JSON.stringify(filterItem, null, 2)}`;
   };
-  const asValue = (v: any) => pgp.as.format("$1", [v]);
-
   const filterEntries = Object.entries(filterItem);
   const [firstFilterEntry, ...otherFilterEnties] = filterEntries;
   if (!firstFilterEntry) {
@@ -78,10 +76,8 @@ export const parseFilterItem = (
     const items = filterEntries
       .map(([filterKey, filterValue]) =>
         parseFilterItem({
+          ...args,
           filter: { [filterKey]: filterValue },
-          select,
-          tableAliasRaw,
-          allowedColumnNames,
         }),
       )
       .filter(isDefined);

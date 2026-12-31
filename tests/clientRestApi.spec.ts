@@ -1,6 +1,6 @@
 import { strict as assert } from "assert";
 import type { DBHandlerClient, AuthHandler } from "./client";
-import { type DBSchemaTable, omitKeys, type AnyObject } from "prostgles-types";
+import type { DBSchemaTable } from "prostgles-types";
 import { describe, test } from "node:test";
 
 export const clientRestApi = async (
@@ -72,11 +72,6 @@ export const clientRestApi = async (
           })
         | undefined;
       assert.equal(idColumn?.clientSchemaTest?.sid, token);
-      // Connection setup and direct requests apply customization different numbers of times.
-      const withoutPassCount = ({ clientSchemaTest, ...info }: AnyObject) => ({
-        ...info,
-        clientSchemaTest: clientSchemaTest && omitKeys(clientSchemaTest, ["passes"]),
-      });
       await Promise.all(
         tableSchema.map(async ({ name, columns, ...otherInfo }) => {
           const cols = await db[name]?.getColumns?.();
@@ -84,8 +79,8 @@ export const clientRestApi = async (
           if (db[name]?.getColumns) {
             const restCols = await dbRest(name, "getColumns", {});
             assert.deepStrictEqual(columns, cols);
-            assert.deepStrictEqual(columns.map(withoutPassCount), restCols.map(withoutPassCount));
-            assert.deepStrictEqual(withoutPassCount(otherInfo), withoutPassCount(info!));
+            assert.deepStrictEqual(columns, restCols);
+            assert.deepStrictEqual(otherInfo, info);
             if (name === "planes") {
               assert.ok(restCols.length);
               for (const column of restCols) {
@@ -112,7 +107,10 @@ export const clientRestApi = async (
         (value: Buffer) => Array.from(value),
         (value: Buffer) => value, // JSON.stringify invokes Buffer.toJSON().
         (value: Buffer) => ({ encoding: "base64", data: value.toString("base64") }),
-        (value: Buffer) => ({ encoding: "base64", data: value.toString("base64").replace(/=+$/, "") }),
+        (value: Buffer) => ({
+          encoding: "base64",
+          data: value.toString("base64").replace(/=+$/, ""),
+        }),
       ];
       const readFile = async (url: string) => {
         const response = await fetch(`http://127.0.0.1:3001${url}`, {
@@ -152,7 +150,10 @@ export const clientRestApi = async (
       }
       const count = await fileRest("files", "count", {});
       const invalidData = [
-        [-1], [256], [1.5], ["1"],
+        [-1],
+        [256],
+        [1.5],
+        ["1"],
         { type: "Buffer", data: [256] },
         { type: "Buffer", data: "invalid" },
         { encoding: "base64", data: "%%%" },
@@ -178,12 +179,16 @@ export const clientRestApi = async (
             const message = error.error?.message;
             assert.match(message, /data|original_name/);
             if (
-              payload.data && typeof payload.data === "object" &&
-              "encoding" in payload.data && payload.data.encoding === "base64"
+              payload.data &&
+              typeof payload.data === "object" &&
+              "encoding" in payload.data &&
+              payload.data.encoding === "base64"
             ) {
-              assert.ok(message.includes(
-                'canonical standard base64, with correct "=" padding or no padding',
-              ));
+              assert.ok(
+                message.includes(
+                  'canonical standard base64, with correct "=" padding or no padding',
+                ),
+              );
               assert.ok(message.includes('"YQ==" or "YQ"'));
             }
             if (payload.data === "unencoded string") {

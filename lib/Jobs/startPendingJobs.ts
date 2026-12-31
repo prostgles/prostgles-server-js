@@ -8,7 +8,7 @@ import { enqueueJob, getNewJob } from "./enqueueJob";
 import { getJobExecutionUserId, getJobUser } from "./getJobContext";
 import { getJobDefinition } from "./getJobDefinition";
 import { getJobTableHandler } from "./getJobTableHandler";
-import { jobError, matchesJobTriggerCondition } from "./jobUtils";
+import { getJobRowFilter, jobError, matchesJobTriggerCondition } from "./jobUtils";
 import type { JobRecord, JobTransaction } from "./JobTypes";
 
 export const startPendingJobs = async (
@@ -154,7 +154,7 @@ const lockTargetRow = async (
   transaction: JobTransaction["t"],
 ) => {
   const { where } = await prepareWhere(table, {
-    filter: primaryKey,
+    filter: getJobRowFilter(table, primaryKey),
     select: undefined,
     localParams: undefined,
     tableRule: undefined,

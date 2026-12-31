@@ -204,34 +204,12 @@ export const runClientRequest = async function (
   );
 };
 
-export const clientCanRunSqlRequest = async function (
-  this: Prostgles,
-  clientReq: AuthClientRequest,
-) {
-  this.checkNotDestroyed();
-  if (!this.opts.publishRawSQL || typeof this.opts.publishRawSQL !== "function") {
-    return { allowed: false, clientReq };
-  }
-  const canRunSQL = async () => {
-    const publishParams = await this.publishParser?.getPublishParams(clientReq, undefined);
-    this.checkNotDestroyed();
-    const allowedToRunSQL = publishParams && (await this.opts.publishRawSQL?.(publishParams));
-    return allowedToRunSQL === true || allowedToRunSQL === "*";
-  };
-
-  const allowed = await canRunSQL();
-  return { allowed, reqInfo: clientReq };
-};
-
 export const runClientSqlRequest = async function (
   this: Prostgles,
   unvalidatedArgs: SQLRequest,
   clientReq: AuthClientRequest,
 ) {
-  const { allowed } = await clientCanRunSqlRequest.bind(this)(clientReq);
-  if (!allowed) {
-    throw "Not allowed to execute sql";
-  }
+  this.checkNotDestroyed();
   const validation = getJSONBObjectSchemaValidationError(
     {
       query: { type: "string" },
@@ -246,7 +224,6 @@ export const runClientSqlRequest = async function (
   }
   const reqData = validation.data;
   const { query, params, options } = reqData;
-  this.checkNotDestroyed();
   return this.dboBuilder.runSQL(query, params, options, { clientReq });
 };
 

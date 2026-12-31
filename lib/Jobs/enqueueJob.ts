@@ -7,6 +7,7 @@ import { getJobDefinition } from "./getJobDefinition";
 import type { JobInsertRecord, JobRecord, JobTransaction, RuntimeJobDefinition } from "./JobTypes";
 import { getJobTableHandler } from "./getJobTableHandler";
 import { getJobParams } from "./getJobParams";
+import { getJobRowFilter } from "./jobUtils";
 import { retryableStatusesSQL } from "./jobTableConfig";
 
 /** Enqueue configured jobs inside the trigger, start or rerun transaction. */
@@ -35,19 +36,15 @@ export const enqueueJob = async (
   const tableSQL = prostgles.jobs.tableSQL;
   const rowTable = jobIdColumn !== undefined && table !== null ? transaction.dbx[table] : undefined;
   const targetRowFilter =
-    table !== null && prostgles.isMedia(table) ?
-      { id: targetRowPkey.id }
-    : {
-        $and: Object.entries(targetRowPkey).map(([column, value]) => ({
-          [column]: { $eq: value },
-        })),
-      };
+    !rowTable ? undefined
+    : rowTable.is_media ? { id: targetRowPkey.id }
+    : getJobRowFilter(rowTable, targetRowPkey);
   if (rowTable && options.reason === "rerun") {
     /* Match row-trigger lock ordering: the target row before the job advisory lock. */
     await rowTable.find(targetRowFilter, { select: "", limit: null, forUpdate: true });
   }
   const setJobId = async (jobId: string) => {
-    if (!rowTable || jobIdColumn === undefined) {
+    if (!rowTable || !targetRowFilter || jobIdColumn === undefined) {
       return { jobId, targetRow: undefined };
     }
     const targetRow = await rowTable.update(

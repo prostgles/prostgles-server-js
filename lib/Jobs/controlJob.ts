@@ -16,11 +16,7 @@ import type {
   JobTransaction,
   ManualJobControlOptions,
 } from "./JobTypes";
-import {
-  assertJobControlStatus,
-  getJobPrimaryKeyNames,
-  matchesJobTriggerCondition,
-} from "./jobUtils";
+import { assertJobControlStatus, getJobRowFilter, matchesJobTriggerCondition } from "./jobUtils";
 import { controlManualJob } from "./controlManualJob";
 
 export const controlJob = async <S, Row extends AnyObject>(
@@ -64,7 +60,6 @@ export const controlJob = async <S, Row extends AnyObject>(
   if (!rowTable) {
     throw new Error(`Job source table not found: ${table}`);
   }
-  const primaryKeys = getJobPrimaryKeyNames(rowTable);
   const jobs = getJobTableHandler(prostgles, transaction);
   const transactionJobs = prostgles.jobs.api.withTransaction(transaction.dbx);
   const { rowJobId } = options;
@@ -79,26 +74,19 @@ export const controlJob = async <S, Row extends AnyObject>(
     );
     rowLookup = run?.target_row_pkey;
   }
-  if (
-    !rowLookup ||
-    !primaryKeys.length ||
-    primaryKeys.some((key) => rowLookup[key] === undefined)
-  ) {
-    throw new Error("Job row primary key is unavailable");
-  }
-  const filter = Object.fromEntries(primaryKeys.map((key) => [key, { $eq: rowLookup[key] }]));
+  const filter = getJobRowFilter(rowTable, rowLookup);
   const rows = await findReadableRows(filter);
   const [readableRow] = rows;
   if (rows.length !== 1 || !readableRow) {
     throw new Error("Job lookup must reference one readable row");
   }
-  const targetRowPkey = pickKeys(readableRow, primaryKeys) as JobRecord["target_row_pkey"];
-  if (!primaryKeys.every((key) => key in targetRowPkey)) {
+  const targetRowPkey: JobRecord["target_row_pkey"] = pickKeys(readableRow, rowTable.primaryKey);
+  if (!rowTable.primaryKey.every((key) => key in targetRowPkey)) {
     throw new Error("Job row primary key is unavailable");
   }
   /* A run action must lock the requested link, even if the job definition has changed. */
   const previousJobId: string | null | undefined =
-    rowJobId ?? (await rowTable.findOne({ $and: [targetRowPkey, filter] }))?.[jobIdColumn];
+    rowJobId ?? (await rowTable.findOne(filter))?.[jobIdColumn];
   if (previousJobId === undefined) {
     throw new Error("Job row is unavailable");
   }
@@ -107,10 +95,8 @@ export const controlJob = async <S, Row extends AnyObject>(
     targetRowPkey,
     { jobName: name, operation: options.operation },
     async () => {
-      const row = await rowTable.findOne(
-        { $and: [targetRowPkey, filter, { [jobIdColumn]: previousJobId }] },
-        { forUpdate: true },
-      );
+      const linkedRowFilter = { ...filter, [jobIdColumn]: previousJobId };
+      const row = await rowTable.findOne(linkedRowFilter, { forUpdate: true });
       if (!row) {
         throw new Error("Job row changed; retry the operation");
       }
@@ -124,7 +110,7 @@ export const controlJob = async <S, Row extends AnyObject>(
         prostgles.getExecution(),
         "runtime",
       );
-      const matches = await findReadableRows({ $and: [targetRowPkey, filter, rowFilter ?? {}] });
+      const matches = await findReadableRows({ $and: [filter, rowFilter ?? {}] });
       if (matches.length !== 1) {
         throw new Error("Job row is no longer readable");
       }
@@ -151,11 +137,7 @@ export const controlJob = async <S, Row extends AnyObject>(
         : input;
       const prepare = async () => {
         await options.run?.(row as Row, dbx, params);
-        if (
-          !(await rowTable.findOne({
-            $and: [targetRowPkey, { [jobIdColumn]: previousJobId }],
-          }))
-        ) {
+        if (!(await rowTable.findOne(linkedRowFilter))) {
           throw new Error("Job control must preserve the target row and job link");
         }
         if (!job && !(await matchesJobTriggerCondition(rowTable, targetRowPkey, when))) {

@@ -12,7 +12,7 @@ import { getInFilterCondition } from "./getInFilterCondition";
 import { parseFilterRightValue } from "./parseFilterRightValue";
 import { FILTER_OPERAND_TO_SQL_OPERAND, FILTER_OPERANDS } from "./Filtering";
 import type { SelectItemValidated } from "../DboBuilder/QueryBuilder/QueryBuilder";
-import { pgp } from "../DboBuilder/DboBuilderTypes";
+import { asValue } from "../PubSubManager/PubSubManagerUtils";
 
 export const getFilterItemCondition = ({
   selItem,
@@ -23,15 +23,9 @@ export const getFilterItemCondition = ({
   selItem: SelectItemValidated;
   rightF: unknown;
 }): string => {
-  const asValue = (v: any) => pgp.as.format("$1", [v]);
-
-  const parseRightVal = (val: any, expect?: "csv" | "array" | "json" | "jsonb") => {
-    try {
-      return parseFilterRightValue(val, { selectItem: selItem, expect });
-    } catch (e: any) {
-      throw new Error(e);
-    }
-  };
+  const columnType = selItem.column_udt_type;
+  const parseRightVal = (value: unknown) =>
+    selItem.columnPGDataType === "ARRAY" ? parseFilterRightValue(value, "array") : asValue(value);
 
   /* Matching sel item */
   if (isObject(rightF)) {
@@ -39,21 +33,16 @@ export const getFilterItemCondition = ({
     let filterOperand = filterKeys[0] as (typeof FILTER_OPERANDS)[number];
 
     if (filterKeys.length === 1 && includes(CompareInFilterKeys, filterOperand)) {
-      return getInFilterCondition(
-        leftQ,
-        selItem.column_udt_type,
-        filterOperand,
-        rightF[filterOperand],
-      );
+      return getInFilterCondition(leftQ, columnType, filterOperand, rightF[filterOperand]);
     }
 
     /** JSON cannot be compared so we'll cast it to TEXT */
-    if (selItem.column_udt_type === "json" || includes(TextFilterKeys, filterOperand)) {
+    if (columnType === "json" || includes(TextFilterKeys, filterOperand)) {
       leftQ += "::TEXT ";
     }
 
     /** It's an object key which means it's an equality comparison against a json object */
-    if (selItem.column_udt_type?.startsWith("json") && !includes(FILTER_OPERANDS, filterOperand)) {
+    if (columnType?.startsWith("json") && !includes(FILTER_OPERANDS, filterOperand)) {
       return leftQ + " = " + parseRightVal(rightF);
     }
 
@@ -63,7 +52,7 @@ export const getFilterItemCondition = ({
     let funcArgs: undefined | any[];
 
     if (
-      selItem.column_udt_type === "interval" &&
+      columnType === "interval" &&
       isObject(rightF) &&
       Object.values(rightF).every((v) => Number.isFinite(v))
     ) {
@@ -71,10 +60,7 @@ export const getFilterItemCondition = ({
       filterValue = Object.entries(rightF)
         .map(([k, v]) => `${v}${k}`)
         .join(" ");
-    } else if (
-      (filterKeys.length !== 1 || !isDefined(filterOperand)) &&
-      selItem.column_udt_type !== "jsonb"
-    ) {
+    } else if ((filterKeys.length !== 1 || !isDefined(filterOperand)) && columnType !== "jsonb") {
       throw new Error("Bad filter. Expecting one key only");
     } else if (isObject(filterValue) && !(filterValue instanceof Date)) {
       /**
@@ -104,15 +90,20 @@ export const getFilterItemCondition = ({
        */
       if (
         funcName.toLowerCase() === "st_makeenvelope" &&
-        selItem.column_udt_type === "geography" &&
+        columnType === "geography" &&
         funcArgs?.[4] !== 4326
       ) {
         leftQ += "::geometry";
       }
 
-      return `${leftQ} ${filterOperand} ${funcName}${parseRightVal(funcArgs, "csv")}`;
+      return `${leftQ} ${filterOperand} ${funcName}${parseFilterRightValue(funcArgs, "csv")}`;
     } else if (["=", "$eq"].includes(filterOperand) && !funcName) {
-      if (filterValue === null) return leftQ + " IS NULL ";
+      if (filterValue === null) {
+        return leftQ + " IS NULL ";
+      }
+      if (Array.isArray(filterValue) && columnType?.startsWith("_")) {
+        return `${leftQ} = ${parseFilterRightValue(filterValue, { columnType })}`;
+      }
       return leftQ + " = " + parseRightVal(filterValue);
     } else if (["<>", "$ne"].includes(filterOperand)) {
       if (filterValue === null) return leftQ + " IS NOT NULL ";
@@ -142,7 +133,7 @@ export const getFilterItemCondition = ({
       const operator = FILTER_OPERAND_TO_SQL_OPERAND[filterOperand];
       return leftQ + ` ${operator} ` + asValue(filterValue);
     } else if (filterOperand === "?") {
-      if (selItem.column_udt_type !== "jsonb" || typeof filterValue !== "string") {
+      if (columnType !== "jsonb" || typeof filterValue !== "string") {
         throw new Error("JSON key-existence filters expect a JSONB column and a string key");
       }
       return leftQ + " ? " + asValue(filterValue);
@@ -157,26 +148,26 @@ export const getFilterItemCondition = ({
         : ["&&", "$overlaps"].includes(filterOperand) ? "&&"
         : "<@";
 
-      if (operand === "<@" || operand === "@>") {
-        if (selItem.column_udt_type === "jsonb") {
-          const filterValueAsString =
-            typeof filterValue === "string" ? filterValue : JSON.stringify(filterValue);
-          return leftQ + operand + parseRightVal(filterValueAsString);
-        }
+      if (columnType === "jsonb" && (operand === "<@" || operand === "@>")) {
+        /* Containment also accepts an already serialized JSON string. */
+        const literal =
+          typeof filterValue === "string" ?
+            asValue(filterValue)
+          : parseFilterRightValue(filterValue, { columnType });
+        return leftQ + operand + literal;
       }
 
       /* Array for sure */
       if (Array.isArray(filterValue)) {
-        return leftQ + operand + parseRightVal(filterValue, "array");
+        return leftQ + operand + parseFilterRightValue(filterValue, "array");
 
         /* FTSQuery */
       } else if (
         filterOperand === "@@" &&
         includes(TextFilter_FullTextSearchFilterKeys, funcName)
       ) {
-        const searchVector =
-          selItem.column_udt_type === "tsvector" ? leftQ : `to_tsvector(${leftQ}::text)`;
-        return `${searchVector} ${operand} ${funcName}${parseRightVal(funcArgs, "csv")}`;
+        const searchVector = columnType === "tsvector" ? leftQ : `to_tsvector(${leftQ}::text)`;
+        return `${searchVector} ${operand} ${funcName}${parseFilterRightValue(funcArgs, "csv")}`;
       } else {
         throw new Error("Unrecognised filter operand: " + filterOperand + " ");
       }
@@ -189,12 +180,8 @@ export const getFilterItemCondition = ({
     return leftQ + " IS NULL ";
   }
 
-  /**
-   * Ensure that when comparing an array to a json column, the array is cast to json
-   */
-  let valueStr = asValue(rightF);
-  if (selItem.column_udt_type?.startsWith("json") && Array.isArray(rightF)) {
-    valueStr = pgp.as.format(`$1::jsonb`, [JSON.stringify(rightF)]);
+  if ((columnType === "json" || columnType === "jsonb") && Array.isArray(rightF)) {
+    return `${leftQ} = ${parseFilterRightValue(rightF, { columnType })}::jsonb`;
   }
-  return `${leftQ} = ${valueStr}`;
+  return `${leftQ} = ${asValue(rightF)}`;
 };

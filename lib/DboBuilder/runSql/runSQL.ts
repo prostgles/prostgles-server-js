@@ -15,6 +15,10 @@ export async function runSQL(
   options: SQLOptions | undefined,
   localParams: LocalParams | undefined,
 ) {
+  if (!(await canRunSQL(this.prostgles, localParams?.clientReq))) {
+    throw "Not allowed to execute sql";
+  }
+
   const queryWithRLS = queryWithoutRLS;
   if (
     queryWithRLS
@@ -31,10 +35,6 @@ export async function runSQL(
         " AND restart server: \n    (linux) sudo service postgresql restart\n   (mac) brew services restart postgres\n "
       );
     }
-  }
-
-  if (!(await canRunSQL(this.prostgles, localParams?.clientReq))) {
-    throw "Not allowed to run SQL";
   }
 
   const { returnType, allowListen, hasParams = true }: SQLOptions = options || {};
@@ -120,12 +120,12 @@ export async function runSQL(
     return rows.map((r) => Object.values(r)[0]);
   } else {
     const typesCache = await this.cacheDBTypes();
-    const qres: SQLResult<typeof returnType> = {
+    const queryResultWithDuration: SQLResult<typeof returnType> = {
       duration: 0,
       ...queryResult,
       fields: getDetailedFieldInfo(typesCache, fields),
     };
-    return qres;
+    return queryResultWithDuration;
   }
 }
 
@@ -163,13 +163,16 @@ export const canRunSQL = async (
   prostgles: Prostgles,
   clientReq: AuthClientRequest | undefined,
 ): Promise<boolean> => {
-  if (!clientReq) return true;
-  const publishParams = await prostgles.publishParser?.getPublishParams(clientReq, undefined);
+  if (!clientReq) {
+    return true;
+  }
+  const publishParams =
+    prostgles.opts.publishRawSQL &&
+    (await prostgles.publishParser?.getPublishParams(clientReq, undefined));
   prostgles.checkNotDestroyed();
-  //@ts-ignore union type that is too complex to represent.
   const publishResult = publishParams && (await prostgles.opts.publishRawSQL?.(publishParams));
   prostgles.checkNotDestroyed();
-  return Boolean((publishResult && typeof publishResult === "boolean") || publishResult === "*");
+  return publishResult === true || publishResult === "*";
 };
 
 export const canCreateTables = async (db: DB): Promise<boolean> => {

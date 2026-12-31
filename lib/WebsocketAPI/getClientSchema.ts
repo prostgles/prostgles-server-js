@@ -3,7 +3,7 @@ import { version } from "../../package.json";
 import type { AuthClientRequest } from "../Auth/AuthTypes";
 import type { Prostgles } from "../Prostgles";
 import type { PermissionScope, PublishParser } from "../PublishParser/PublishParser";
-import { clientCanRunSqlRequest } from "../runClientRequest";
+import { canRunSQL } from "../DboBuilder/runSql/runSQL";
 import { getJobControlBinding } from "../Jobs/getJobControlBinding";
 import { getClientJoins } from "../DboBuilder/joins/getClientJoins";
 
@@ -41,29 +41,12 @@ export async function getClientSchema(
       publishValidationError = e;
       console.error(`\nProstgles Publish validation failed (after socket connected):\n    ->`, e);
     }
-    const rawSQL =
-      (!scope || !!scope.allowSql) && (await clientCanRunSqlRequest.call(this, clientInfo)).allowed;
+    const rawSQL = (!scope || !!scope.allowSql) && (await canRunSQL(this, clientInfo));
 
+    const { tables = [], tableSchemaErrors = {} } = fullSchema ?? {};
     const tablesWithSelectRules = new Set(
-      fullSchema?.tables.filter((t) => t.publishInfo.select).map((t) => t.name) ?? [],
+      tables.filter((table) => table.publishInfo.select).map((table) => table.name),
     );
-    const { tables: rawTables = [] } = fullSchema ?? {};
-    const { tableSchemaErrors = {} } = fullSchema ?? {};
-    const { modifyClientSchema, modifyClientFunctionSchema } = this.opts;
-    const tables = await (() => {
-      if (!modifyClientSchema) return rawTables;
-      const resolvedAuditConfig = this.resolvedAuditConfig;
-      return Promise.all(
-        rawTables.map(async (table) =>
-          modifyClientSchema(
-            table,
-            dboBuilder.dboMap.get(table.name)?.config,
-            userData,
-            resolvedAuditConfig,
-          ),
-        ),
-      );
-    })();
 
     const joins = getClientJoins(dboBuilder, tablesWithSelectRules);
     const joinTables2: string[][] = [];
@@ -100,6 +83,7 @@ export async function getClientSchema(
             const bName = isObject(b) ? b.name : b;
             return aName.localeCompare(bName);
           });
+    const { modifyClientFunctionSchema } = this.opts;
     const methodsWithMetadata =
       modifyClientFunctionSchema ?
         await Promise.all(

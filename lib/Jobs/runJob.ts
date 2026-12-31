@@ -3,7 +3,13 @@ import { createExecutionContext } from "../ExecutionContext";
 import type { ClaimedJob } from "./claimJob";
 import { getJobContext } from "./getJobContext";
 import type { JobContext, JobRecord, JobValue, ParamsSchema } from "./JobTypes";
-import { assertJobValue, jobError, NULL_CHARACTER, PermanentJobError } from "./jobUtils";
+import {
+  assertJobValue,
+  getJobRowFilter,
+  jobError,
+  NULL_CHARACTER,
+  PermanentJobError,
+} from "./jobUtils";
 
 export const runJob = async (
   prostgles: Prostgles,
@@ -71,8 +77,10 @@ export const runJob = async (
     }
     const context = await getJobContext(prostgles, job);
     const rowJob = definition.type === "row" ? definition : undefined;
+    const table = rowJob && prostgles.dboBuilder.dboMap.get(rowJob.table);
     const row =
-      rowJob ? await context.dbo[rowJob.table]?.findOne?.(job.target_row_pkey) : undefined;
+      table &&
+      (await context.dbo[table.name]?.findOne?.(getJobRowFilter(table, job.target_row_pkey)));
     if (rowJob && !row) {
       throw new PermanentJobError("Job row is missing or not permitted");
     }

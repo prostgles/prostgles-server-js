@@ -1,4 +1,4 @@
-import type { AnyObject, ValidatedColumnInfo } from "prostgles-types";
+import type { AnyObject, DBSchemaTable, ValidatedColumnInfo } from "prostgles-types";
 import { _PG_geometric, isDefined, isObject, omitKeys, postgresToTsType } from "prostgles-types";
 import type { ParsedTableRule } from "../PublishParser/PublishParser";
 import type { LocalParams } from "./DboBuilder";
@@ -10,30 +10,22 @@ import { isFileVersionTable } from "../StorageClient/fileVersionUtils";
 
 export const isTableHandler = (v: any): v is TableHandler => "parseUpdateRules" in v;
 
+type GetColumnsParams = { rule: "update"; filter: AnyObject };
+
 export async function getColumns(
   this: ViewHandler,
   lang?: string,
-  params?: { rule: "update"; filter: AnyObject },
+  params?: GetColumnsParams,
   _param3?: undefined,
   tableRules?: ParsedTableRule,
   localParams?: LocalParams,
 ): Promise<ValidatedColumnInfo[]> {
   const start = Date.now();
   try {
-    const rawColumns = await getRawColumns.call(this, lang, params, tableRules, localParams);
-
-    const modifiedTableSchema = await this.dboBuilder.prostgles.opts.modifyClientSchema?.(
-      {
-        name: this.name,
-        ...getRawInfo.call(this, lang, tableRules, localParams),
-        columns: rawColumns,
-      },
-      this.config,
-      localParams?.isRemoteRequest?.clientInfo,
-      this.dboBuilder.prostgles.resolvedAuditConfig,
-    );
-
-    const columns = modifiedTableSchema?.columns ?? rawColumns;
+    const columns =
+      this.dboBuilder.prostgles.opts.modifyClientSchema ?
+        (await getClientTableSchema(this, tableRules, localParams, lang, params)).columns
+      : await getRawColumns.call(this, lang, params, tableRules, localParams);
 
     await this._log({
       command: "getColumns",
@@ -59,11 +51,39 @@ export async function getColumns(
   }
 }
 
+export const getClientTableSchema = async (
+  table: ViewHandler,
+  tableRules: ParsedTableRule | undefined,
+  localParams: LocalParams | undefined,
+  lang?: string,
+  params?: GetColumnsParams,
+): Promise<DBSchemaTable> => {
+  const { opts, resolvedAuditConfig } = table.dboBuilder.prostgles;
+  const schema = {
+    name: table.name,
+    ...getRawInfo.call(table, lang, tableRules, localParams),
+    columns: await getRawColumns.call(table, lang, params, tableRules, localParams),
+  } satisfies DBSchemaTable;
+  if (!opts.modifyClientSchema) {
+    return schema;
+  }
+  const modified = await opts.modifyClientSchema(
+    schema,
+    table.config,
+    localParams?.isRemoteRequest?.clientInfo,
+    resolvedAuditConfig,
+  );
+  return {
+    ...modified,
+    columns: clearIncompletePrimaryKey(modified.columns, table.primaryKey),
+  };
+};
+
 /** Permission-filtered columns before client schema customisation. */
 export async function getRawColumns(
   this: ViewHandler,
   lang?: string,
-  params?: { rule: "update"; filter: AnyObject },
+  params?: GetColumnsParams,
   tableRules?: ParsedTableRule,
   localParams?: LocalParams,
 ): Promise<ValidatedColumnInfo[]> {
@@ -153,8 +173,25 @@ export async function getRawColumns(
     })
     .filter((c) => c.select || c.update || c.delete || c.insert);
 
-  return rawColumns;
+  return clearIncompletePrimaryKey(rawColumns, this.primaryKey);
 }
+
+/* Neither publish rules nor schema customisation can turn a partial key into a row identifier. */
+const clearIncompletePrimaryKey = (
+  columns: ValidatedColumnInfo[],
+  primaryKey: readonly string[],
+) => {
+  const publishedKey = columns.filter((column) => column.is_pkey);
+  if (
+    publishedKey.length === primaryKey.length &&
+    primaryKey.every((name) =>
+      publishedKey.some((column) => column.name === name && column.select && column.filter),
+    )
+  ) {
+    return columns;
+  }
+  return columns.map((column) => (column.is_pkey ? { ...column, is_pkey: false } : column));
+};
 
 const capitalizeFirstLetter = (string: string, nonAlphaNumericReplacement = " ") => {
   const str = string.replace(/[\W_]+/g, nonAlphaNumericReplacement);

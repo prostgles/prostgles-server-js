@@ -5,7 +5,6 @@ import {
   type DBSchemaTable,
   type SocketSQLStreamPacket,
   isDefined,
-  omitKeys,
   type SQLHandler,
   type TableHandler,
 } from "prostgles-types";
@@ -405,11 +404,6 @@ export const clientOnlyQueries = async (
      * tableSchema must contan an array of all tables and their columns that have getInfo and getColumns allowed
      */
     await test("Check tableSchema", async () => {
-      // Connection setup and direct requests apply customization different numbers of times.
-      const withoutPassCount = ({ clientSchemaTest, ...info }: AnyObject) => ({
-        ...info,
-        clientSchemaTest: omitKeys(clientSchemaTest, ["passes"]),
-      });
       const dbTables = Object.entries(db)
         .map(([k, h]) => {
           return h.getColumns && h.getInfo ? k : undefined;
@@ -428,7 +422,7 @@ export const clientOnlyQueries = async (
           const cols = await db[name]?.getColumns?.();
           const info = await db[name]?.getInfo?.();
           assert.deepStrictEqual(columns, cols);
-          assert.deepStrictEqual(withoutPassCount(otherInfo), withoutPassCount(info!));
+          assert.deepStrictEqual(otherInfo, info);
         }),
       );
     });
@@ -849,7 +843,10 @@ export const clientUserQueries = async (db: Partial<DBHandlerClient>, auth: Auth
         id: "00000000-0000-0000-0000-000000000000",
       },
     });
-    assert.deepStrictEqual(defaultCols.filter((column) => column.update), []);
+    assert.deepStrictEqual(
+      defaultCols.filter((column) => column.update),
+      [],
+    );
   });
 };
 

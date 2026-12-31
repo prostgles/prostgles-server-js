@@ -48,9 +48,11 @@ export async function getTablesForSchemaPostgresSQL(
     const uniqueColsReq = await tryCatchV2(() => {
       return t.any<{
         table_oid: number;
+        indisprimary: boolean;
         column_names: string[];
       }>(`
-        SELECT ix.indrelid AS table_oid, array_agg(a.attname ORDER BY k.ordinality)::text[] AS column_names
+        SELECT ix.indrelid AS table_oid, ix.indisprimary,
+          array_agg(a.attname ORDER BY k.ordinality)::text[] AS column_names
         FROM pg_index ix
         JOIN pg_class t ON t.oid = ix.indrelid
         JOIN pg_class i ON i.oid = ix.indexrelid
@@ -59,7 +61,7 @@ export async function getTablesForSchemaPostgresSQL(
         /* indclass has one entry per key column on PostgreSQL 10 and later. */
         WHERE t.relkind IN ('r', 'p') AND k.ordinality <= cardinality(ix.indclass)
           AND ix.indisunique AND ix.indisvalid AND ix.indpred IS NULL AND ix.indexprs IS NULL
-        GROUP BY ix.indrelid, i.relname
+        GROUP BY ix.indrelid, i.relname, ix.indisprimary
         ORDER BY ix.indrelid, i.relname
       `);
     });
@@ -74,7 +76,8 @@ export async function getTablesForSchemaPostgresSQL(
     }
 
     const getTVColumns = await tryCatchV2(async () => {
-      const columnsWithNullProps = await t.manyOrNone<TableSchemaColumn & { table_oid: number }>(
+      type CatalogColumn = Omit<TableSchemaColumn, "is_pkey">;
+      const columnsWithNullProps = await t.manyOrNone<CatalogColumn & { table_oid: number }>(
         `
           SELECT
             table_oid
@@ -83,11 +86,6 @@ export async function getTablesForSchemaPostgresSQL(
               ccc.udt_name, 
               ccc.element_type,
               ccc.element_udt_name,
-              EXISTS (
-                SELECT 1 FROM pg_catalog.pg_constraint pkey
-                WHERE pkey.conrelid = ccc.table_oid AND pkey.contype = 'p'
-                  AND ccc.ordinal_position = ANY(pkey.conkey)
-              ) AS is_pkey,
               col_description(table_oid, ordinal_position) as comment,
               ccc.ordinal_position, 
               ccc.is_nullable = 'YES' as is_nullable,
@@ -136,7 +134,7 @@ export async function getTablesForSchemaPostgresSQL(
         { schemaNames },
       );
 
-      const columnsByTableOid: Record<number, TableSchemaColumn[]> = {};
+      const columnsByTableOid: Record<number, CatalogColumn[]> = {};
       for (const { table_oid, ...col } of columnsWithNullProps) {
         (["character_maximum_length", "numeric_precision", "numeric_scale"] as const).forEach(
           (key) => {
@@ -203,10 +201,19 @@ export async function getTablesForSchemaPostgresSQL(
         --GROUP BY t.table_schema, t.table_name, t.is_view, t.view_definition, t.oid
         ORDER BY schema, name
         `;
-      const tablesAndViews = (
+      const tablesAndViews: TableSchema[] = (
         await t.any<Omit<TableSchema, "columns" | "parent_tables">>(query, { schemaNames })
       ).map((table) => {
-        const columns = columnsByTableOid[table.oid] ?? [];
+        const visibleColumns = columnsByTableOid[table.oid] ?? [];
+        const indexes = uniqueColsReq.data?.filter((index) => index.table_oid === table.oid) ?? [];
+        const primaryKey = indexes.find((index) => index.indisprimary)?.column_names ?? [];
+        /* Column grants can hide part of a composite key from information_schema. */
+        const hasFullKey = primaryKey.every((name) => visibleColumns.some((c) => c.name === name));
+        const columns = visibleColumns.map((column) => ({
+          ...column,
+          is_pkey: hasFullKey && primaryKey.includes(column.name),
+        }));
+        const uniqueColumnGroups = indexes.map((index) => index.column_names);
 
         const parent_tables =
           getViewParentTables.data?.parent_tables.find((vr) => vr.oid === table.oid)?.table_names ??
@@ -215,7 +222,7 @@ export async function getTablesForSchemaPostgresSQL(
           schema: table.schema,
           name: table.name,
         };
-        return { ...table, qualifiedNameParts, columns, parent_tables };
+        return { ...table, qualifiedNameParts, columns, parent_tables, uniqueColumnGroups };
       });
       return { tablesAndViews };
     });
@@ -241,7 +248,11 @@ export async function getTablesForSchemaPostgresSQL(
 
     const tableSchemaList = getTablesAndViews.data.tablesAndViews
       .concat(getMaterialViewsReq.data.materialViews)
-      .map((table) => ({ ...table, name: table.escaped_identifier }));
+      .map((table) => ({
+        ...table,
+        name: table.escaped_identifier,
+        uniqueColumnGroups: table.uniqueColumnGroups ?? [],
+      }));
     let viewDbTypes: Awaited<ReturnType<typeof getDbTypes>> | undefined;
     const getViewDbTypes: typeof getDbTypes = async (transaction) =>
       (viewDbTypes ??= await getDbTypes(transaction));
@@ -294,10 +305,6 @@ export async function getTablesForSchemaPostgresSQL(
         return col;
       });
       table.isHyperTable = getHyperTablesReq.data?.hyperTables?.includes(table.name);
-
-      table.uniqueColumnGroups = uniqueColsReq.data
-        ?.filter((r) => r.table_oid === table.oid)
-        .map((r) => r.column_names);
     }
 
     const res = {

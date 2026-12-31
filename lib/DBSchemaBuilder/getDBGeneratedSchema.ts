@@ -1,4 +1,10 @@
-import { fromEntries, isDefined, isEmpty, type TableSchema } from "prostgles-types";
+import {
+  fromEntries,
+  getPrimaryKeyColumnNames,
+  isDefined,
+  isEmpty,
+  type TableSchema,
+} from "prostgles-types";
 import type { TableConfig } from "../TableConfig/TableConfigTypes";
 import { isAuditTable } from "../Audit/AuditTable";
 import type { SchemaConfigAudit } from "../Audit/AuditTypes";
@@ -86,6 +92,7 @@ export const getDBGeneratedSchema = ({
           `insertColumns: ${DB_GENERATED_NAMES.SCHEMA}[${JSON.stringify(tableOrView.name)}]["columns"] extends infer Row ? Row extends unknown ? Omit<Row, ${excludedFileColumns.map(({ name }) => JSON.stringify(name)).join(" | ")}> & { ${excludedFileColumns.map(({ name }) => `${JSON.stringify(name)}?: never`).join("; ")} } : never : never;`
         : "";
       tables.push(`${escapeTSNames(tableOrView.name)}: {
+    primaryKey: ${JSON.stringify(getPrimaryKeyColumnNames(columns))};
     columns: ${
       checkedColumns ??
       `{${cols
