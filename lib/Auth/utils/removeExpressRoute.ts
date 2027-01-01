@@ -3,7 +3,9 @@ import type { ExpressApp } from "../../RestApi";
 import type { Express } from "express";
 import { matchesRoute } from "./matchesRoute";
 
-export const getRouter = (app: ExpressApp | Express) => {
+export const getRouter = (app: (ExpressApp | Express) & { lazyrouter?: () => void }) => {
+  /* Express 4 defers creating the router until the first route is registered. */
+  app.lazyrouter?.();
   const router = (app._router || app.router) as ExpressApp["_router"] | undefined;
   if (typeof router === "string") {
     throw new Error("app.router is a string");
@@ -25,6 +27,23 @@ export const getRouter = (app: ExpressApp | Express) => {
   };
 };
 
+/** Express appends routes and middleware synchronously. Track only this registration's layers. */
+export const registerExpressRoutes = (app: Express, register: () => void) => {
+  const { router, getStack } = getRouter(app);
+  const stack = getStack();
+  const start = stack.length;
+  try {
+    register();
+  } catch (error) {
+    stack.splice(start);
+    throw error;
+  }
+  const layers = new Set(stack.slice(start));
+  return () => {
+    router.stack = getStack().filter((layer) => !layers.has(layer));
+  };
+};
+
 export const removeExpressRoute = (
   app: ExpressApp | Express | undefined,
   _routePaths: (string | undefined)[],
@@ -41,34 +60,4 @@ export const removeExpressRoute = (
     return !routePaths.some((routePath) => matchesRoute(routePath, path));
   });
   router.stack = newRoutes;
-};
-
-let testedApp: ExpressApp | Express | undefined;
-export const removeExpressRoutesTest = async (app: ExpressApp | Express) => {
-  if (testedApp) return;
-  app.get("/removeExpressRoute", (req, res) => {
-    res.json({ v: 1 });
-  });
-  const { getStack } = getRouter(app);
-  const currentRoutes = getStack().slice(0);
-  removeExpressRoute(app, ["/removeExpressRoute"]);
-  if (getStack().length !== currentRoutes.length - 1) {
-    throw "removeExpressRoutesTest failed app._router.stack length is not correct";
-  }
-  /** Full test */
-  if (process.env.NODE_TEST_CONTEXT && process.env.TEST_TYPE === "server") {
-    app.get("/removeExpressRoute", (req, res) => {
-      res.json({ v: 2 });
-    });
-    const r = (await fetch("http://localhost:3001/removeExpressRoute").then((res) =>
-      res.json(),
-    )) as {
-      v: number;
-    };
-    if (r.v !== 2) {
-      throw "removeExpressRoute failed " + JSON.stringify(r);
-    }
-    removeExpressRoute(app, ["/removeExpressRoute"]);
-  }
-  testedApp = app;
 };

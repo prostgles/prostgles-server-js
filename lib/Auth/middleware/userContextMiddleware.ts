@@ -1,7 +1,6 @@
 import type e from "express";
 import type { RequestHandler } from "express";
 import type { AuthHandler } from "../AuthHandler";
-import { upsertNamedExpressMiddleware } from "../utils/upsertNamedExpressMiddleware";
 import type { GetUserOrRedirected } from "../utils/handleGetUser";
 
 export function setupUserContextMiddleware(this: AuthHandler, app: e.Express) {
@@ -12,7 +11,7 @@ export function setupUserContextMiddleware(this: AuthHandler, app: e.Express) {
 
     next();
   };
-  upsertNamedExpressMiddleware(app, userContextMiddleware, "prostglesUserContextMiddleware");
+  app.use(userContextMiddleware);
 }
 
 /** Express request with a `getUser` method installed by the Prostgles auth middleware. */

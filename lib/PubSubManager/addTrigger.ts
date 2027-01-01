@@ -6,21 +6,22 @@ import type { ViewSubscriptionOptions } from "./PubSubManager";
 import { type PubSubManager } from "./PubSubManager";
 import { EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID } from "./PubSubManagerUtils";
 import { udtNamesWithoutEqualityComparison } from "./init/getDataWatchFunctionQuery";
+import { DB_OBJ_NAMES } from "./init/getPubSubManagerInitQuery";
 
 export type AddTriggerParams = {
   table_name: string;
   condition: string;
   tracked_columns: [string, ...string[]] | undefined;
+  view?: Extract<ViewSubscriptionOptions, { type: "view" }>;
 };
 export async function addTrigger(
   this: PubSubManager,
   params: AddTriggerParams,
-  viewOptions: ViewSubscriptionOptions | undefined,
-  socket: ClientSocketWithCachedData | undefined,
+  { socket, refresh = true }: { socket: ClientSocketWithCachedData | undefined; refresh?: boolean },
 ) {
   const addedTrigger = await tryCatchV2(async () => {
-    const { table_name } = { ...params };
-    let { condition } = { ...params };
+    const { table_name, view } = params;
+    let { condition } = params;
     if (!table_name) throw "MISSING table_name";
     if (!condition || !condition.trim().length) {
       condition = "TRUE";
@@ -39,8 +40,8 @@ export async function addTrigger(
       tableName: table_name,
       condition: condition,
       conditionHash: crypto.createHash("md5").update(condition).digest("hex"),
-      relatedViewName: viewOptions?.viewName ?? null,
-      relatedViewDef: viewOptions?.definition ?? null,
+      relatedViewName: view?.viewName ?? null,
+      relatedViewDef: view?.definition ?? null,
       columnsInfo: getColumnsInfo(params, tableHandler),
     };
 
@@ -56,7 +57,8 @@ export async function addTrigger(
       AND NOT EXISTS (
         SELECT 1  
         FROM pg_catalog.pg_trigger t
-        WHERE tgname like format('prostgles_triggers_%s_', at.table_name) || '%'
+        WHERE tgrelid = to_regclass(at.table_name)
+        AND tgfoid = '${DB_OBJ_NAMES.data_watch_func}()'::regprocedure
         AND tgenabled = 'O'
       );
 
@@ -98,8 +100,9 @@ export async function addTrigger(
       ),
     );
 
-    /** This might be redundant due to trigger on app_triggers */
-    await this.refreshTriggers();
+    if (refresh) {
+      await this.refreshTriggers();
+    }
 
     return trgVals;
   });

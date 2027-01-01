@@ -94,7 +94,7 @@ export class Prostgles {
   };
 
   db?: DB;
-  adminClient?: Awaited<ReturnType<typeof getAdminClient>>;
+  adminClient?: ReturnType<typeof getAdminClient>;
   pgp?: PGP;
   dbo?: DBHandlerServerInternal;
   _dboBuilder?: DboBuilder;
@@ -430,7 +430,8 @@ export class Prostgles {
       if (this.tableConfigurator?.initialising) {
         console.error("TableConfigurator WILL deadlock", { reason });
       }
-      this.tableConfigurator = new TableConfigurator(this);
+      const tableConfigurator = new TableConfigurator(this);
+      this.tableConfigurator = tableConfigurator;
       try {
         const now = Date.now();
         await this.opts.onLog?.({
@@ -438,7 +439,7 @@ export class Prostgles {
           command: "tableConfigurator.init.start",
           duration: -1,
         });
-        await this.tableConfigurator.init();
+        await tableConfigurator.init();
         await this.opts.onLog?.({
           type: "debug",
           command: "tableConfigurator.init.end",
@@ -454,6 +455,7 @@ export class Prostgles {
           throw e;
         }
       }
+      return tableConfigurator;
     });
     await this.opts.onLog?.({
       type: "debug",

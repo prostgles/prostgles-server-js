@@ -1,8 +1,11 @@
+import { deleteDisconnectedApps } from "./orphanTriggerCheck";
 import type { PubSubManager } from "./PubSubManager";
 
 export const startDataNotificationPolling = (manager: PubSubManager) => {
   const batchSize = 1000;
   let polling = Promise.resolve();
+  let lastAppCheck = Date.now();
+  let appCheck: Promise<void> | undefined;
   let timeout: NodeJS.Timeout | undefined;
   let stopped = false;
   const isStopped = () => stopped || manager.destroyed;
@@ -19,6 +22,12 @@ export const startDataNotificationPolling = (manager: PubSubManager) => {
       delay = 1000;
       console.error("Error polling subscription data notifications", error);
     };
+    if (!appCheck && Date.now() - lastAppCheck >= manager.appCheckFrequencyMS) {
+      lastAppCheck = Date.now();
+      appCheck = deleteDisconnectedApps(manager.db).finally(() => {
+        appCheck = undefined;
+      });
+    }
     polling = manager.db
       .any<{ id: string; payload: string }>(
         `
@@ -34,11 +43,9 @@ export const startDataNotificationPolling = (manager: PubSubManager) => {
         if (refreshPending) {
           refreshPending = false;
           try {
-            await manager.refreshTriggers();
+            await manager.restoreRegistrations();
             await Promise.all([
-              ...manager.subs
-                .filter((sub) => sub.is_ready)
-                .map((sub) => manager.pushSubData(sub)),
+              ...manager.subs.filter((sub) => sub.is_ready).map((sub) => manager.pushSubData(sub)),
               // Reconcile with the client instead of trusting the cached last synced row.
               ...manager.syncs.map((sync) => manager.syncData(sync, {}, "trigger")),
             ]);
@@ -79,6 +86,6 @@ export const startDataNotificationPolling = (manager: PubSubManager) => {
     stopped = true;
     if (listener) listener.onReconnect = undefined;
     clearTimeout(timeout);
-    await polling;
+    await Promise.all([polling, appCheck]);
   };
 };

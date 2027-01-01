@@ -11,7 +11,6 @@ import {
   NOTIF_CHANNEL,
   NOTIF_TYPE,
 } from "../PubSubManagerUtils";
-import { getAppCheckQuery } from "../orphanTriggerCheck";
 import { getDataWatchFunctionQuery } from "./getDataWatchFunctionQuery";
 
 export const DB_OBJ_NAMES = {
@@ -22,6 +21,9 @@ export const DB_OBJ_NAMES = {
   schema_watch_trigger: "prostgles_schema_watch_trigger_new",
   schema_watch_trigger_drop: "prostgles_schema_watch_trigger_new_drop",
 } as const;
+
+export const PUBSUB_INIT_LOCK =
+  "PERFORM pg_advisory_xact_lock(hashtextextended('prostgles.pubsub.init', 0));";
 
 const PROSTGLES_SCHEMA_EXISTS_QUERY = `
   SELECT 1 
@@ -38,71 +40,32 @@ const PROSTGLES_SCHEMA_VERSION_OK_QUERY = `
   AND schema_md5 = \${schema_md5}
 `;
 
-const getInitQuery = (debugMode: boolean | undefined, pgVersion: number) => {
-  const canReplaceTriggers = pgVersion >= 140006;
-  const createTriggerQuery =
-    canReplaceTriggers ?
-      `CREATE OR REPLACE TRIGGER %1$I`
-    : `
-    DROP TRIGGER IF EXISTS %1$I ON %2$s;
-    CREATE TRIGGER %1$I
-    `;
-
-  return `
-BEGIN; -- TRANSACTION ISOLATION LEVEL SERIALIZABLE;
-
---SET  TRANSACTION ISOLATION LEVEL SERIALIZABLE;
-
-/* 
-* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID}
-*/
+const getInitQuery = (debugMode: boolean | undefined) => `
+/* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */
 
 DO
 $do$
-DECLARE
-    reset_pubsub BOOLEAN := false;
 BEGIN
+        ${PUBSUB_INIT_LOCK}
 
-    /* Drop older version.  */
-    IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'prostgles') THEN
-
-      /* The seemingly useless IF nesting is done to prevent pg evaluating the entire condition and throw a 'schema_md5 column does not exist' */
-      IF
-        /* Backwards compatibility. Cannot check schema version */
-        NOT EXISTS(
-          ${PROSTGLES_SCHEMA_EXISTS_QUERY}
-        )
-      THEN
-        reset_pubsub := true;
-      ELSIF
-        /* There is no newer version or same same version but different schema */
-        NOT EXISTS (
-          ${PROSTGLES_SCHEMA_VERSION_OK_QUERY}
-        )
-      THEN
-        reset_pubsub := true;
-
-      END IF;
-
-    END IF;
-
-
-    IF reset_pubsub OR NOT EXISTS (
-        SELECT 1 
-        FROM information_schema.schemata 
-        WHERE schema_name = 'prostgles'
-      ) 
-    THEN 
+        /* Recheck after waiting for another initializer. Legacy versions lack schema_md5. */
+        IF EXISTS (${PROSTGLES_SCHEMA_EXISTS_QUERY}) THEN
+            IF EXISTS (${PROSTGLES_SCHEMA_VERSION_OK_QUERY}) THEN
+                RETURN;
+            END IF;
+        END IF;
 
         CREATE SCHEMA IF NOT EXISTS prostgles;
         COMMENT ON SCHEMA prostgles IS 'Used by prostgles-server to enable data/schema change tracking through subscribe/sync/watchSchema';
 
-        -- Keep application dependencies on the validator and helper functions intact.
-        DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.schema_watch_func}() CASCADE;
-        DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.data_watch_func}() CASCADE;
-        DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.data_notification_func}(TEXT, TEXT);
-        DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.trigger_add_remove_func}() CASCADE;
-        DROP TABLE IF EXISTS prostgles.data_notifications, prostgles.app_triggers, prostgles.apps, prostgles.versions CASCADE;
+        /* Preserve live registrations and queued changes when upgrading compatible schemas. */
+        IF to_regclass('prostgles.data_notifications') IS NULL OR NOT EXISTS (${PROSTGLES_SCHEMA_EXISTS_QUERY}) THEN
+            DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.schema_watch_func}() CASCADE;
+            DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.data_watch_func}() CASCADE;
+            DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.data_notification_func}(TEXT, TEXT);
+            DROP FUNCTION IF EXISTS ${DB_OBJ_NAMES.trigger_add_remove_func}() CASCADE;
+            DROP TABLE IF EXISTS prostgles.data_notifications, prostgles.app_triggers, prostgles.apps, prostgles.versions CASCADE;
+        END IF;
 
         ${CREATE_VALIDATE_SCHEMA_FUNCTION_SQL}
 
@@ -113,9 +76,9 @@ BEGIN
         );
         COMMENT ON TABLE prostgles.versions IS 'Stores the prostgles schema creation query hash and package version number to identify when a newer schema needs to be re-created';
 
-        INSERT INTO prostgles.versions(version, schema_md5) 
-        VALUES(${asValue(version)}, \${schema_md5}) 
-        ON CONFLICT DO NOTHING;
+        DELETE FROM prostgles.versions;
+        INSERT INTO prostgles.versions(version, schema_md5)
+        VALUES(${asValue(version)}, \${schema_md5});
 
 
         CREATE OR REPLACE FUNCTION prostgles.random_string(length INTEGER DEFAULT 33) RETURNS TEXT AS $$
@@ -205,7 +168,7 @@ BEGIN
         );
         COMMENT ON TABLE prostgles.apps IS 'Keep track of prostgles server apps connected to db to combine common triggers. Heartbeat used due to no logout triggers in postgres';
 
-        CREATE UNLOGGED TABLE prostgles.data_notifications (
+        CREATE UNLOGGED TABLE IF NOT EXISTS prostgles.data_notifications (
           app_id TEXT NOT NULL REFERENCES prostgles.apps(id) ON DELETE CASCADE,
           id BIGINT GENERATED ALWAYS AS IDENTITY,
           payload TEXT NOT NULL,
@@ -259,178 +222,95 @@ BEGIN
         CREATE OR REPLACE FUNCTION ${DB_OBJ_NAMES.trigger_add_remove_func}() RETURNS TRIGGER 
         AS $$
 
-            DECLARE operations TEXT[] := ARRAY['insert', 'update', 'delete'];
-            DECLARE op TEXT;
-            DECLARE query TEXT;
-            DECLARE trg_name TEXT;
-            DECLARE trw RECORD;           
-            DECLARE app RECORD; 
-            DECLARE start_time BIGINT;
-            DECLARE changed_triggers_count integer;        
-            
+            DECLARE
+                affected_table TEXT;
+                operation RECORD;
+                trigger_name TEXT;
+                legacy_name NAME;
+                existing_trigger RECORD;
+                start_time BIGINT := EXTRACT(EPOCH FROM now()) * 1000;
             BEGIN
-                
-                start_time := EXTRACT(EPOCH FROM now()) * 1000;
+                FOR affected_table IN SELECT DISTINCT table_name FROM changed_rows ORDER BY table_name
+                LOOP
+                    /* Recheck committed trigger state after concurrent registrations or removals. */
+                    PERFORM pg_advisory_xact_lock(hashtextextended('prostgles.app_triggers.' || affected_table, 0));
+                    IF TG_OP = 'DELETE' AND EXISTS (
+                        SELECT 1 FROM prostgles.app_triggers WHERE table_name = affected_table
+                    ) THEN
+                        CONTINUE;
+                    END IF;
 
-                --RAISE NOTICE 'prostgles.app_triggers % ', TG_OP;
-
-                /* If no other listeners (app_triggers) left on table then DISABLE actual table data watch triggers */
-                IF TG_OP = 'DELETE' THEN
-
-                    --RAISE NOTICE 'DELETE trigger_add_remove_func table: % ', ' ' || COALESCE((SELECT concat_ws(' ', string_agg(table_name, ' & '), count(*), min(inserted) ) FROM prostgles.app_triggers) , ' 0 ');
-                    --RAISE NOTICE 'DELETE trigger_add_remove_func old_table:  % ', '' || COALESCE((SELECT concat_ws(' ', string_agg(table_name, ' & '), count(*), min(inserted) ) FROM old_table), ' 0 ');
-                    
-                    SELECT count(*) 
-                    FROM old_table 
-                    INTO changed_triggers_count;
-                    
-                    /* Disable actual triggers if needed */
-                    FOR trw IN 
-                        SELECT DISTINCT table_name 
-                        FROM old_table ot
-                        WHERE NOT EXISTS (
-                          SELECT 1 
-                          FROM prostgles.app_triggers t 
-                          WHERE t.table_name = ot.table_name
-                        )
-                        AND EXISTS (
-                          SELECT trigger_name 
-                          FROM information_schema.triggers 
-                          WHERE trigger_name IN (
-                            concat_ws('_', 'prostgles_triggers', table_name, 'insert'),
-                            concat_ws('_', 'prostgles_triggers', table_name, 'update'),
-                            concat_ws('_', 'prostgles_triggers', table_name, 'delete')
-                          )
-                        )
-                        ORDER BY table_name
+                    FOR operation IN
+                        SELECT * FROM (VALUES
+                            ('insert', 'NEW TABLE AS new_table'),
+                            ('update', 'OLD TABLE AS old_table NEW TABLE AS new_table'),
+                            ('delete', 'OLD TABLE AS old_table')
+                        ) AS operations(action, transition_tables)
                     LOOP
-
-                        FOREACH op IN ARRAY operations
-                        LOOP 
-                            trg_name := concat_ws('_', 'prostgles_triggers', trw.table_name, op);
-                             
-                            EXECUTE format(' ALTER TABLE %s DISABLE TRIGGER %I ;', trw.table_name, trg_name);
-                        END LOOP;
-                                      
-                    END LOOP;
-
-                /* If newly added listeners on table then CREATE table data watch triggers */
-                ELSIF TG_OP = 'INSERT' THEN
-                      
-                    SELECT count(*) 
-                    FROM new_table 
-                    INTO changed_triggers_count;
- 
-                    /* Loop through newly added tables to add data watch triggers */
-                    FOR trw IN  
-
-                        SELECT DISTINCT table_name 
-                        FROM new_table nt
-
-                        /* Table did not exist prior to this insert */
-                        WHERE NOT EXISTS (
-                            SELECT 1 
-                            FROM prostgles.app_triggers t 
-                            WHERE t.table_name = nt.table_name
-                            AND   t.inserted   < nt.inserted    -- exclude current record (this is an after trigger). Turn into before trigger?
-                        )
-                        ORDER BY table_name
-                    LOOP
-
-                        IF (
-                          SELECT COUNT(*) 
-                          FROM information_schema.triggers
-                          WHERE trigger_name IN (
-                            'prostgles_triggers_' || trw.table_name || '_insert',
-                            'prostgles_triggers_' || trw.table_name || '_update',
-                            'prostgles_triggers_' || trw.table_name || '_delete'
-                          )
-                        ) = 3
-                        THEN
-                          query := concat_ws(E'\n', 
-                            format(' ALTER TABLE %s ENABLE TRIGGER %I ;', trw.table_name, 'prostgles_triggers_' || trw.table_name || '_insert'),
-                            format(' ALTER TABLE %s ENABLE TRIGGER %I ;', trw.table_name, 'prostgles_triggers_' || trw.table_name || '_update'),
-                            format(' ALTER TABLE %s ENABLE TRIGGER %I ;', trw.table_name, 'prostgles_triggers_' || trw.table_name || '_delete')
-                          );
-                        ELSE 
-
-                          query := format(
-                              $q$ 
-                                  ${createTriggerQuery}
-                                  AFTER INSERT ON %2$s
-                                  REFERENCING NEW TABLE AS new_table
-                                  FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.data_watch_func}();
-                                  /* removed to allow less privileges for a user to create subscriptions
-                                    COMMENT ON TRIGGER %1$I ON %2$s IS 'Prostgles internal trigger used to notify when data in the table changed';
-                                  */
-                              $q$,  
-                              'prostgles_triggers_' || trw.table_name || '_insert', 
-                              trw.table_name                                                
-                          ) ||
-                          format(
-                              $q$ 
-                                ${createTriggerQuery}
-                                AFTER UPDATE ON %2$s
-                                REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table
-                                FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.data_watch_func}();
-                              $q$,  
-                              'prostgles_triggers_' || trw.table_name || '_update', 
-                              trw.table_name   
-                          ) || 
-                          format(
-                              $q$ 
-                                  ${createTriggerQuery}
-                                  AFTER DELETE ON %2$s
-                                  REFERENCING OLD TABLE AS old_table
-                                  FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.data_watch_func}(); 
-                              $q$,
-                              'prostgles_triggers_' || trw.table_name || '_delete', 
-                              trw.table_name  
-                          );
+                        /* Keep existing names unless PostgreSQL would truncate the operation suffix. */
+                        trigger_name := concat_ws('_', 'prostgles_triggers', affected_table, operation.action);
+                        legacy_name := trigger_name::name;
+                        IF trigger_name <> legacy_name::text THEN
+                            trigger_name := concat_ws('_', 'prostgles_triggers', md5(affected_table), operation.action);
                         END IF;
 
-
-                        --RAISE NOTICE ' % ', query;
-
-                        
-                        query := format(
-                            $q$
-                                DO $e$ 
+                        /* A rename keeps the original trigger name. For truncated legacy names,
+                           match the relation and transition tables to distinguish shared prefixes. */
+                        FOR existing_trigger IN
+                            SELECT tgrelid::regclass AS target_table, tgname, tgenabled
+                            FROM pg_catalog.pg_trigger
+                            WHERE tgfoid = '${DB_OBJ_NAMES.data_watch_func}()'::regprocedure
+                            AND (TG_OP <> 'DELETE' OR tgenabled <> 'D')
+                            AND (
+                                (tgname = trigger_name AND (TG_OP = 'DELETE' OR tgrelid = to_regclass(affected_table)))
+                                OR (
+                                    tgname = legacy_name AND tgrelid = to_regclass(affected_table)
+                                    AND (tgnewtable IS NOT NULL) = (operation.action <> 'delete')
+                                    AND (tgoldtable IS NOT NULL) = (operation.action <> 'insert')
+                                )
+                            )
+                        LOOP
+                            IF TG_OP = 'DELETE' THEN
                                 BEGIN
+                                    EXECUTE format('ALTER TABLE %s DISABLE TRIGGER %I', existing_trigger.target_table, existing_trigger.tgname);
+                                EXCEPTION WHEN insufficient_privilege THEN
+                                    /* TRIGGER grants allow registration, but only owners can disable triggers. */
+                                    RAISE NOTICE 'Leaving trigger % on % enabled: %', existing_trigger.tgname, existing_trigger.target_table, SQLERRM;
+                                END;
+                            ELSIF existing_trigger.tgenabled <> 'O' THEN
+                                EXECUTE format('ALTER TABLE %s ENABLE TRIGGER %I', affected_table, existing_trigger.tgname);
+                            END IF;
+                        END LOOP;
+
+                        IF TG_OP = 'INSERT' AND NOT FOUND THEN
+                            EXECUTE format(
+                                $q$
                                     /* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */
-                                    %s
-
-                                END $e$;
-                            $q$,
-                            query
-                        ) ;
-                        
-
-                        EXECUTE query;
-                                    
+                                    CREATE TRIGGER %1$I
+                                    AFTER %3$s ON %2$s
+                                    REFERENCING %4$s
+                                    FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.data_watch_func}();
+                                $q$,
+                                trigger_name, affected_table, operation.action, operation.transition_tables
+                            );
+                        END IF;
                     END LOOP;
+                END LOOP;
 
-                END IF;
-
-                /** Notify all apps about trigger table change */
-                IF changed_triggers_count > 0 THEN
-                  FOR app IN 
-                    SELECT * FROM prostgles.apps
-                  LOOP
-                    PERFORM ${DB_OBJ_NAMES.data_notification_func}(
-                      app.id,
-                      concat_ws(
-                        ${asValue(DELIMITER)}, 
-                        ${asValue(NOTIF_TYPE.data_trigger_change)},
-                        json_build_object(
-                          'TG_OP', TG_OP, 
-                          'duration', (EXTRACT(EPOCH FROM now()) * 1000) - start_time,
-                          'query', ${debugMode ? "LEFT(current_query(), 400)" : "'Only shown in debug mode'"}
-                        )
-                      )::TEXT
-                    );
-                  END LOOP;
-                END IF;
+                /* Each app caches only its own triggers. Locking unrelated app rows can deadlock orphan cleanup. */
+                PERFORM ${DB_OBJ_NAMES.data_notification_func}(
+                  app_id,
+                  concat_ws(
+                    ${asValue(DELIMITER)},
+                    ${asValue(NOTIF_TYPE.data_trigger_change)},
+                    json_build_object(
+                      'TG_OP', TG_OP,
+                      'duration', (EXTRACT(EPOCH FROM now()) * 1000) - start_time,
+                      'query', ${debugMode ? "LEFT(current_query(), 400)" : "'Only shown in debug mode'"}
+                    )
+                  )
+                )
+                FROM (SELECT DISTINCT app_id FROM changed_rows) affected_apps;
 
                 RETURN NULL;
             END;
@@ -441,13 +321,13 @@ BEGIN
         DROP TRIGGER IF EXISTS prostgles_triggers_insert ON prostgles.app_triggers;
         CREATE TRIGGER prostgles_triggers_insert
         AFTER INSERT ON prostgles.app_triggers
-        REFERENCING NEW TABLE AS new_table
+        REFERENCING NEW TABLE AS changed_rows
         FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.trigger_add_remove_func}();
       
         DROP TRIGGER IF EXISTS prostgles_triggers_delete ON prostgles.app_triggers;
         CREATE TRIGGER prostgles_triggers_delete
         AFTER DELETE ON prostgles.app_triggers
-        REFERENCING OLD TABLE AS old_table
+        REFERENCING OLD TABLE AS changed_rows
         FOR EACH STATEMENT EXECUTE PROCEDURE ${DB_OBJ_NAMES.trigger_add_remove_func}();
       
 
@@ -507,22 +387,15 @@ BEGIN
                       );
                     END LOOP;
 
-                    ${getAppCheckQuery()}
-
                 END IF;
 
             END;
         $$ LANGUAGE plpgsql;
         COMMENT ON FUNCTION ${DB_OBJ_NAMES.schema_watch_func} IS 'Prostgles internal function used to notify when schema has changed';
 
-    END IF;
-
 END
 $do$;
-
-COMMIT;
 `;
-};
 
 /**
  * Initialize the prostgles schema and functions needed for realtime data and schema changes
@@ -533,8 +406,7 @@ export const getPubSubManagerInitQuery = async function (
 ): Promise<string | undefined> {
   const db = this.prostgles.dbForSchema;
   if (!db) throw new Error("Schema database connection is not initialized");
-  const versionNum = await db.one("SELECT current_setting('server_version_num')::int as val");
-  const initQuery = getInitQuery(this.prostgles.opts.DEBUG_MODE, versionNum.val);
+  const initQuery = getInitQuery(this.prostgles.opts.DEBUG_MODE);
   const { schema_md5 = "none" } = await db.oneOrNone("SELECT md5($1) as schema_md5", [
     initQuery.trim(),
   ]);
@@ -552,7 +424,7 @@ export const getPubSubManagerInitQuery = async function (
     return existingSchemaVersions;
   });
   if (!existingSchemaVersions?.length) {
-    console.log("getPubSubManagerInitQuery: Outdated prostgles schema. Re-creating...");
+    console.log("getPubSubManagerInitQuery: Upgrading prostgles schema...");
     return query;
   }
 

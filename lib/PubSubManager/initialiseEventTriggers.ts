@@ -1,12 +1,8 @@
-import * as pgp from "pg-promise";
 import { type PubSubManager } from "./PubSubManager";
 import { getIsSuperUser } from "../Prostgles";
 import { EVENT_TRIGGER_TAGS } from "../Event_Trigger_Tags";
-import { DELETE_DISCONNECTED_APPS_QUERY } from "./orphanTriggerCheck";
-import { DB_OBJ_NAMES } from "./init/getPubSubManagerInitQuery";
-import { EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID } from "./PubSubManagerUtils";
-
-const asValue = (v: any) => pgp.as.format("$1", [v]);
+import { DB_OBJ_NAMES, PUBSUB_INIT_LOCK } from "./init/getPubSubManagerInitQuery";
+import { asValue, EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID } from "./PubSubManagerUtils";
 
 export async function initialiseEventTriggers(this: PubSubManager) {
   const { watchSchema } = this.dboBuilder.prostgles.opts;
@@ -16,82 +12,24 @@ export async function initialiseEventTriggers(this: PubSubManager) {
     );
   }
 
-  try {
-    /** We use these names because they include schema where necessary */
-    const allTableNames = [...this.dboBuilder.dboMap.keys()];
-    const tableFilterQuery =
-      allTableNames.length ?
-        `OR table_name NOT IN (${allTableNames.map((tblName) => asValue(tblName)).join(", ")})`
-      : "";
-    const query = pgp.as.format(
-      `
-        BEGIN;--  ISOLATION LEVEL SERIALIZABLE;
-        
-        /**                                 
-         * ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID}
-         *  Drop stale triggers
-         * */
-        DO
-        $do$
-          DECLARE trg RECORD;
-            q   TEXT;
-            ev_trg_needed BOOLEAN := FALSE;
-            ev_trg_exists BOOLEAN := FALSE;
-            is_super_user BOOLEAN := FALSE;
-        BEGIN
-
-            /**
-             *  Delete disconnected app records, this will delete related triggers
-             * */
-            ${DELETE_DISCONNECTED_APPS_QUERY};
-
-            DELETE FROM prostgles.app_triggers
-            WHERE app_id NOT IN (SELECT id FROM prostgles.apps)
-            ${tableFilterQuery}
-            ;
-            
-            /** IS THIS STILL NEEDED? Delete existing triggers without locking 
-            */
-              LOCK TABLE prostgles.app_triggers IN ACCESS EXCLUSIVE MODE;
-              EXECUTE format(
-                $q$
-
-                  CREATE TEMP TABLE %1$I AS --ON COMMIT DROP AS
-                  SELECT * FROM prostgles.app_triggers;
-
-                  DELETE FROM prostgles.app_triggers;
-
-                  INSERT INTO prostgles.app_triggers
-                  SELECT * FROM %1$I;
-
-                  DROP TABLE IF EXISTS %1$I;
-                $q$, 
-                ${asValue("triggers_" + this.appId)}
-              );
-            
-            ${SCHEMA_WATCH_EVENT_TRIGGER_QUERY}
-            
-        END
-        $do$; 
-
-
-        COMMIT;
-      `,
-      { EVENT_TRIGGER_TAGS },
-    );
-
-    await this.db
-      .tx((t) => t.any(query))
-      .catch((e: any) => {
-        console.error("prepareTriggers failed: ", e);
-        throw e;
-      });
-
-    return true;
-  } catch (e) {
-    console.error("prepareTriggers failed: ", e);
-    throw e;
-  }
+  await this.db.none(
+    `
+      /* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */
+      DO $do$
+      DECLARE
+        q TEXT;
+        ev_trg_needed BOOLEAN;
+        ev_trg_exists BOOLEAN;
+        is_super_user BOOLEAN;
+      BEGIN
+        ${PUBSUB_INIT_LOCK}
+        ${SCHEMA_WATCH_EVENT_TRIGGER_QUERY}
+      END
+      $do$;
+    `,
+    { EVENT_TRIGGER_TAGS },
+  );
+  return true;
 }
 
 const SCHEMA_WATCH_EVENT_TRIGGER_QUERY = `

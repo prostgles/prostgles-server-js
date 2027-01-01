@@ -17,6 +17,109 @@ import type { SchemaInfo } from "prostgles-server/dist/TableConfig/getSchemaForT
 import { testTableConfigMigrations } from "./tableConfigMigrations.spec";
 
 export const testTableConfigValidation = async (parentDb: DB) => {
+  await test("startup closes both pools when the first database query fails", async () => {
+    let db: DB | undefined;
+    let adminClient: Prostgles["adminClient"];
+    const server = new Prostgles({
+      dbConnection: parentDb.$cn,
+      onReady: () => {},
+      onQuery: (error) => {
+        if (!error) {
+          db = server.db;
+          adminClient = server.adminClient;
+          throw new Error("Initial query failed");
+        }
+      },
+    });
+    await assert.rejects(initTestInstance(server), /Initial query failed/);
+    assert.equal(db?.$pool.ended, true);
+    assert.equal(adminClient?.ended, true);
+  });
+
+  await test("tableConfig waits for pending PubSubManager initialization on shutdown", async () => {
+    const server = new Prostgles({ dbConnection: parentDb.$cn, onReady: () => {} });
+    const instance = await initTestInstance(server);
+    const [manager] = await Promise.all([server.dboBuilder.getPubSubManager(), instance.destroy()]);
+    assert.equal(manager.destroyed, true);
+    assert.equal(manager.postgresNotifListenManager?.destroyed, true);
+    await parentDb.none("SELECT 1 FROM prostgles.apps WHERE id = $1", [server.appId]);
+  });
+
+  await test("tableConfig releases subscriptions once on failed startup and restart", async () => {
+    let failContext = true;
+    let unmounts = 0;
+    const options = {
+      dbConnection: parentDb.$cn,
+      tableConfig: {
+        items: {
+          onMount: async ({ dbo }) => {
+            const subscription = await dbo.items!.subscribe({}, { skipFirst: true }, () => {});
+            return {
+              onUnmount: async () => {
+                await subscription.unsubscribe();
+                unmounts++;
+              },
+            };
+          },
+        },
+      },
+      createContext: () => {
+        if (failContext) {
+          throw new Error("Context setup failed");
+        }
+        return undefined;
+      },
+      onReady: () => {},
+    } satisfies ProstglesInitOptions;
+    let adminClient: Prostgles["adminClient"];
+    const failed = new Prostgles({
+      ...options,
+      onLog: (event) => {
+        if (event.type === "syncOrSub" && event.command === "postgresNotifListenManager.destroy") {
+          adminClient = failed.adminClient;
+          throw new Error("Cleanup logging failed");
+        }
+      },
+    });
+    await assert.rejects(failed.init(options.onReady, { type: "init" }), /Context setup failed/);
+    assert.equal(unmounts, 1);
+    const manager = await failed.dboBuilder.getPubSubManager();
+    assert.equal(manager.destroyed, true);
+    assert.equal(manager.deletingOrphanedTriggers, undefined);
+    assert.equal(manager.db.$pool.ended, true);
+    assert.equal(adminClient?.ended, true);
+    await parentDb.none("SELECT 1 FROM prostgles.app_triggers WHERE app_id = $1", [failed.appId]);
+    await parentDb.none("SELECT 1 FROM prostgles.apps WHERE id = $1", [failed.appId]);
+
+    failContext = false;
+    const server = new Prostgles(options);
+    const instance = await server.init(options.onReady, { type: "init" });
+    try {
+      failContext = true;
+      await assert.rejects(instance.restart(), /Context setup failed/);
+      assert.equal(unmounts, 3);
+      failContext = false;
+      await instance.restart();
+      assert.equal((await server.dboBuilder.getPubSubManager()).subs.length, 1);
+
+      /* The older update fails after a newer one has already mounted and created its context. */
+      const latestContext = {};
+      await assert.rejects(
+        instance.update({
+          createContext: async () => {
+            await instance.update({ createContext: () => latestContext });
+            throw new Error("Older update failed");
+          },
+        }),
+        /Older update failed/,
+      );
+      assert.equal(instance.context, latestContext);
+      assert.equal((await server.dboBuilder.getPubSubManager()).subs.length, 1);
+    } finally {
+      await instance.destroy();
+    }
+    assert.equal(unmounts, 6);
+  });
   await testTableConfigMigrations(parentDb);
   await test("tableConfig schema diffs accept unchanged quoted table names", async () => {
     const tableNames = ["schema_diff_plain", "SchemaDiffMixedCase", 'schema_diff"quoted'];
@@ -586,6 +689,7 @@ export const testTableConfigValidation = async (parentDb: DB) => {
             code: "23514",
             constraint: "reject_subscription",
           });
+          assert.equal((await prgl.dboBuilder.getPubSubManager()).subs.length, 0);
           assert.deepEqual(await instance._db.one("SELECT pg_backend_pid() AS pid"), connection);
           assert.equal((await instance.db.validated!.findOne!({ id: 1 }))?.id, 1);
         } finally {
@@ -603,12 +707,4 @@ export const testTableConfigValidation = async (parentDb: DB) => {
   });
 };
 
-const initTestInstance = async (prgl: Prostgles) => {
-  try {
-    return await prgl.init(() => {}, { type: "init" });
-  } catch (error) {
-    await prgl.adminClient?.end();
-    await prgl.dbForSchema?.$pool.end();
-    throw error;
-  }
-};
+const initTestInstance = (prgl: Prostgles) => prgl.init(() => {}, { type: "init" });

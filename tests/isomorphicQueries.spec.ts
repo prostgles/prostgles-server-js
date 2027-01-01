@@ -1502,7 +1502,8 @@ export const isomorphicQueries = async (
           `
           SELECT tgname, tgenabled = 'O' as enabled 
           FROM pg_catalog.pg_trigger 
-          WHERE tgname like format('prostgles_triggers_%s_', \${table_name}) || '%'
+          WHERE tgrelid = to_regclass(\${table_name})
+            AND tgfoid = 'prostgles.prostgles_trigger_function()'::regprocedure
         `,
           { table_name },
           { returnType: "rows" },

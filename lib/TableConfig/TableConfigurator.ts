@@ -1,11 +1,10 @@
-import type { ColumnInfo } from "prostgles-types";
+import type { ColumnInfo, MaybePromise } from "prostgles-types";
 import { isObject } from "prostgles-types";
 import type { DB, DBHandlerServerInternal, Prostgles } from "../Prostgles";
 import {
   DEFAULT_SYNC_BATCH_SIZE,
   DEFAULT_SYNC_THROTTLE,
 } from "../PubSubManager/PubSubManagerUtils";
-import { createIdentifierMap } from "../utils/utils";
 import { getColumnConfig } from "./getColumnConfig";
 import { initTableConfig } from "./initTableConfig";
 import { runSQLFile } from "./runSQLFile";
@@ -39,8 +38,10 @@ export class TableConfigurator {
     this.managedTriggerPrefixes = prostgles.tableConfigurator?.managedTriggerPrefixes ?? [];
   }
 
+  private readonly unmountCallbacks: Array<() => MaybePromise<void>> = [];
+
   destroy = async () => {
-    for (const { onUnmount } of Object.values(this.tableOnMounts)) {
+    for (const onUnmount of this.unmountCallbacks.splice(0)) {
       try {
         await onUnmount();
       } catch (error) {
@@ -49,17 +50,15 @@ export class TableConfigurator {
     }
   };
 
-  tableOnMounts = createIdentifierMap<{ onUnmount: () => void | Promise<void> }>();
   setTableOnMounts = async () => {
-    this.tableOnMounts = createIdentifierMap();
-    for (const [tableName, tableConfig] of Object.entries(this.config)) {
+    for (const tableConfig of Object.values(this.config)) {
       if ("onMount" in tableConfig && tableConfig.onMount) {
         const cleanup = await tableConfig.onMount({
           dbo: this.dbo,
           _db: this.db,
         });
         if (cleanup) {
-          this.tableOnMounts[tableName] = cleanup;
+          this.unmountCallbacks.push(cleanup.onUnmount);
         }
       }
     }

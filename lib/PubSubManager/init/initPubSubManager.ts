@@ -3,10 +3,8 @@ import { PostgresNotifListenManager } from "../../PostgresNotifListenManager";
 import { getWatchSchemaTagList } from "../../SchemaWatch/getWatchSchemaTagList";
 import { type PubSubManager } from "../PubSubManager";
 import { getPubSubManagerInitQuery } from "./getPubSubManagerInitQuery";
-import { asValue, NOTIF_CHANNEL } from "../PubSubManagerUtils";
+import { NOTIF_CHANNEL } from "../PubSubManagerUtils";
 import { startDataNotificationPolling } from "../startDataNotificationPolling";
-export const REALTIME_TRIGGER_CHECK_QUERY =
-  "prostgles-server internal query used to manage realtime triggers";
 
 export const tout = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
@@ -46,39 +44,11 @@ export async function initPubSubManager(this: PubSubManager): Promise<PubSubMana
 
   if (!this.getIsDestroyed()) return;
 
-  /* Prepare App id */
-  if (!this.appInfoWasInserted) {
-    this.appInfoWasInserted = true;
-    const check_frequency_ms = this.appCheckFrequencyMS;
-    const watching_schema_tag_names =
-      this.dboBuilder.prostgles.schemaWatch?.type.watchType !== "NONE" ?
-        getWatchSchemaTagList(this.dboBuilder.prostgles.opts.watchSchema)
-      : null;
-    await this.db.one(
-      "INSERT INTO prostgles.apps (id, check_frequency_ms, watching_schema_tag_names, application_name) \
-      VALUES($1, $2, $3, current_setting('application_name')) \
-      RETURNING *; ",
-      [this.appId, check_frequency_ms, watching_schema_tag_names]
-    );
-
-    const appRecord = await this.db.one<{ application_name: string | null }>(
-      "SELECT * FROM prostgles.apps WHERE id = $1",
-      [this.appId]
-    );
-    if (!appRecord.application_name?.includes(this.appId)) {
-      throw `initPubSubManager error: App record with application_name containing appId (${this.appId}) not found`;
-    }
-
-    await this.db.any(`
-      DELETE FROM prostgles.app_triggers
-      WHERE app_id = ${asValue(this.appId)}
-    `);
-  }
-
+  await registerApp(this);
   this.postgresNotifListenManager = new PostgresNotifListenManager(
     this.db,
     this.notifListener,
-    NOTIF_CHANNEL.getFull(this.appId)
+    NOTIF_CHANNEL.getFull(this.appId),
   );
 
   await this.initialiseEventTriggers();
@@ -86,3 +56,22 @@ export async function initPubSubManager(this: PubSubManager): Promise<PubSubMana
 
   return this;
 }
+
+export const registerApp = async (manager: PubSubManager) => {
+  const { appId, appCheckFrequencyMS, dboBuilder } = manager;
+  const { opts, schemaWatch } = dboBuilder.prostgles;
+  const tags =
+    schemaWatch?.type.watchType !== "NONE" ? getWatchSchemaTagList(opts.watchSchema) : null;
+  /* Updating the row on reconnect invalidates any pending cleanup of its previous xmin. */
+  const app = await manager.db.one<{ application_name: string }>(
+    `INSERT INTO prostgles.apps (id, check_frequency_ms, watching_schema_tag_names, application_name)
+     VALUES ($1, $2, $3, current_setting('application_name'))
+     ON CONFLICT (id) DO UPDATE SET application_name = EXCLUDED.application_name
+     RETURNING application_name`,
+    [appId, appCheckFrequencyMS, tags],
+  );
+  manager.appInfoWasInserted = true;
+  if (!app.application_name.includes(appId)) {
+    throw new Error(`App record with application_name containing appId (${appId}) not found`);
+  }
+};

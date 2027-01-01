@@ -1,7 +1,7 @@
 import * as pg from "pg";
 import type { DB } from "../../initProstgles";
 
-export const getAdminClient = async (db: DB, onDbDropped?: () => void) => {
+export const getAdminClient = (db: DB, onDbDropped?: () => void) => {
   const adminClient = new pg.Pool({
     ...getConnectionDetails(db),
     max: 1,
@@ -19,10 +19,6 @@ export const getAdminClient = async (db: DB, onDbDropped?: () => void) => {
     });
   }
 
-  /**
-   * validate the connection and let the pool acquire/release its client internally
-   */
-  await adminClient.query("SELECT 1");
   return adminClient;
 };
 

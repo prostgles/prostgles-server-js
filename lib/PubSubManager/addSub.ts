@@ -55,11 +55,18 @@ export async function addSub(
       createHash("sha256").update(serializedParams).digest("hex")
     : serializedParams;
   const channel_name = `${this.socketChannelPrefix}.${table_name}.${channelParams}.m.sub`;
-  const mainTrigger = {
-    table_name: table_name,
-    condition: parseCondition(condition),
-    tracked_columns,
-  } satisfies AddTriggerParams;
+  const triggers: AddTriggerParams[] = (viewOptions?.relatedTables ?? []).map((related) => ({
+    table_name: related.tableName,
+    condition: parseCondition(related.condition),
+    tracked_columns: related.tracked_columns,
+    view: viewOptions?.type === "view" ? viewOptions : undefined,
+  }));
+  if (!table_info.is_view) {
+    triggers.push({ table_name, condition: parseCondition(condition), tracked_columns });
+  }
+  if (!triggers.length) {
+    throw "PubSubManager: view parent_tables missing";
+  }
 
   const newSub: Subscription = {
     pushRequestedVersion: 0,
@@ -71,12 +78,12 @@ export async function addSub(
     socket,
     subscribeOptions,
     table_info,
-    is_ready: true,
+    is_ready: false,
     is_throttling: false,
     socket_id: socket?.id,
     table_rules,
     localParams,
-    triggers: [mainTrigger],
+    triggers,
   };
 
   const result: AddSubResult = {
@@ -88,26 +95,27 @@ export async function addSub(
 
   const [matchingSub] = this.getClientSubs(newSub);
   if (matchingSub) {
+    if (!matchingSub.is_ready) {
+      throw new Error("An identical subscription is still being registered");
+    }
     console.error(
       `Trying to add a duplicate ${onData ? "local" : "socket"} sub for: ${channel_name}`,
     );
     return result;
   }
 
+  /* Reserve the subscription while its triggers are registered, then attach socket listeners. */
   this.upsertSocket(socket);
-
-  if (viewOptions) {
-    for (const relatedTable of viewOptions.relatedTables) {
-      const relatedTrigger = {
-        table_name: relatedTable.tableName,
-        condition: parseCondition(relatedTable.condition),
-        tracked_columns: relatedTable.tracked_columns,
-      } satisfies AddTriggerParams;
-
-      newSub.triggers.push(relatedTrigger);
-
-      await this.addTrigger(relatedTrigger, viewOptions, socket);
+  this.subs.push(newSub);
+  try {
+    for (const trigger of triggers) {
+      await this.addTrigger(trigger, { socket });
     }
+    newSub.is_ready = true;
+  } catch (error) {
+    this.subs = this.subs.filter((sub) => sub !== newSub);
+    this.deleteOrphanedTriggers(new Set(newSub.triggers.map((trigger) => trigger.table_name)));
+    throw error;
   }
 
   const { skipFirst, throttleOpts, throttle } = subscribeOptions;
@@ -151,17 +159,6 @@ export async function addSub(
       removeListeners();
       cb(null, { res });
     });
-  }
-
-  this.subs.push(newSub);
-
-  /** A view will not have triggers. Related tables are added triggers instead */
-  if (table_info.is_view) {
-    if (!viewOptions?.relatedTables.length) {
-      throw "PubSubManager: view parent_tables missing";
-    }
-  } else {
-    await this.addTrigger(mainTrigger, undefined, socket);
   }
 
   return result;

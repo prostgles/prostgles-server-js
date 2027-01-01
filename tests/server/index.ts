@@ -1,4 +1,5 @@
 import express from "express";
+import { strict as assert } from "node:assert";
 import path from "path";
 import prostgles, {
   defineFunction,
@@ -27,7 +28,7 @@ const ioWatchSchema =
 http.listen(3001);
 
 import { isomorphicQueries } from "../isomorphicQueries.spec";
-import { removeExpressRoutesTest } from "prostgles-server/dist/Auth/AuthHandler";
+import { removeExpressRoute } from "prostgles-server/dist/Auth/AuthHandler";
 import { serverOnlyQueries } from "../serverOnlyQueries.spec";
 
 import { type DBSchema as AliasedSchema, type DBGeneratedSchema } from "../DBGeneratedSchema";
@@ -94,6 +95,15 @@ const dbConnection = {
 };
 
 void (async () => {
+  const replacementRoute = "/removeExpressRoute";
+  if (process.env.TEST_TYPE === "server") {
+    /* Register before startup so the auth catch-all cannot intercept these requests. */
+    app.get(["/scripts", "/styles"], (_req, res) => res.sendStatus(204));
+    app.get(/^\/images$/, (_req, res) => res.sendStatus(204));
+    app.get(replacementRoute, (_req, res) => res.sendStatus(200));
+    removeExpressRoute(app, [replacementRoute]);
+    app.get(replacementRoute, (_req, res) => res.sendStatus(204));
+  }
   if (isClientTest && process.env.TEST_NAME === "useProstgles") {
     await prostgles<DBGeneratedSchema>({
       dbConnection,
@@ -467,10 +477,10 @@ void (async () => {
 
           log("Waiting for client...");
         } else if (process.env.TEST_TYPE === "server") {
-          /* Removing a string route must preserve array and RegExp routes. */
-          app.get(["/scripts", "/styles"], (_req, res) => res.sendStatus(200));
-          app.get(/^\/images$/, (_req, res) => res.sendStatus(200));
-          await removeExpressRoutesTest(app);
+          /* Express startup preserves replaced, array and RegExp routes. */
+          for (const route of [replacementRoute, "/styles", "/images"]) {
+            assert.equal((await fetch(`http://localhost:3001${route}`)).status, 204, route);
+          }
           await serverOnlyQueries(dbo as unknown as DBHandlerServerInternal, db, withUserRLS);
           log("Server-only query tests successful");
           await isomorphicQueries(dbo, sql, log);

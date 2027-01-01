@@ -1,5 +1,4 @@
 import { DB_OBJ_NAMES } from "./getPubSubManagerInitQuery";
-import { getAppCheckQuery } from "../orphanTriggerCheck";
 import { asValue, DELIMITER, NOTIF_TYPE } from "../PubSubManagerUtils";
 
 /**
@@ -76,8 +75,6 @@ export const getDataWatchFunctionQuery = (debugMode: boolean | undefined) => {
                   END IF;
                     
                 END IF;
-
-                ${getAppCheckQuery()}
 
                 RETURN NULL;
                

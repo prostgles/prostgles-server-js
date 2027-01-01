@@ -6,6 +6,7 @@ import {
   tryCatchV2,
 } from "prostgles-types";
 import type { AddSyncParams, BasicCallback, PubSubManager, SyncParams } from "./PubSubManager";
+import type { AddTriggerParams } from "./addTrigger";
 import { parseCondition } from "./PubSubManagerUtils";
 
 /**
@@ -21,9 +22,12 @@ export async function addSync(
     const { socket, rawSelect, table_info, table_rules, filter, params, condition, initialData } =
       syncParams;
     const { localParams } = syncParams;
-    const conditionParsed = parseCondition(condition);
-
     const { name: table_name } = table_info;
+    const trigger = {
+      table_name,
+      condition: parseCondition(condition),
+      tracked_columns: undefined,
+    } satisfies AddTriggerParams;
     const channelName = getSyncChannelName({
       tableName: table_name,
       filter,
@@ -77,9 +81,8 @@ export async function addSync(
       });
       const newSync = {
         channel_name: channelName,
-        table_name,
+        ...trigger,
         filter,
-        condition: conditionParsed,
         sid,
         table_rules,
         ...syncConfig,
@@ -123,11 +126,7 @@ export async function addSync(
       return newSync;
     };
 
-    await this.addTrigger(
-      { table_name, condition: conditionParsed, tracked_columns: undefined },
-      undefined,
-      socket,
-    );
+    await this.addTrigger(trigger, { socket });
 
     // Check and register without yielding so concurrent attachments share one sync.
     const newSync = upsertSync();

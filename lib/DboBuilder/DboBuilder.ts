@@ -59,11 +59,6 @@ export class DboBuilder {
   dboMap: Map<string, TableHandler> = new Map();
 
   /**
-   * Undefined if cannot create table triggers
-   */
-  private _pubSubManager?: PubSubManager;
-
-  /**
    * Used for db.sql field type details
    */
   dbTypesCache?: Awaited<ReturnType<typeof getDbTypes>>;
@@ -101,35 +96,32 @@ export class DboBuilder {
 
   getPubSubManagerPromise?: Promise<PubSubManager>;
   getPubSubManager = async (): Promise<PubSubManager> => {
-    this.getPubSubManagerPromise ??= (async () => {
-      if (!this._pubSubManager) {
-        const canExecute = await getCanExecute(this.db);
-        if (!canExecute)
-          throw "PubSubManager based subscriptions not possible: Cannot run EXECUTE statements on this connection";
-
-        const {
-          data: pubSubManager,
-          error,
-          hasError,
-        } = await tryCatchV2(async () => {
-          const pubSubManager = await PubSubManager.create(this);
-          return pubSubManager;
-        });
-        this._pubSubManager = pubSubManager;
-        if (hasError || !this._pubSubManager) {
-          await this.prostgles.opts.onLog?.({
-            type: "debug",
-            command: "PubSubManager.create",
-            duration: 0,
-            error: getSerialisableError(error),
-          });
-          console.error("Could not create PubSubManager", getQueryErrorPositionInfo(error));
-          throw "Could not create this._pubSubManager check logs";
-        }
-      }
-      return this._pubSubManager;
-    })();
+    if (!this.getPubSubManagerPromise) {
+      this.prostgles.checkNotDestroyed();
+      this.getPubSubManagerPromise = this.createPubSubManager().catch((error: unknown) => {
+        this.getPubSubManagerPromise = undefined;
+        throw error;
+      });
+    }
     return this.getPubSubManagerPromise;
+  };
+
+  private createPubSubManager = async () => {
+    if (!(await getCanExecute(this.db))) {
+      throw "PubSubManager based subscriptions not possible: Cannot run EXECUTE statements on this connection";
+    }
+    const { data, error, hasError } = await tryCatchV2(() => PubSubManager.create(this));
+    if (hasError || !data) {
+      await this.prostgles.opts.onLog?.({
+        type: "debug",
+        command: "PubSubManager.create",
+        duration: 0,
+        error: getSerialisableError(error),
+      });
+      console.error("Could not create PubSubManager", getQueryErrorPositionInfo(error));
+      throw "Could not create PubSubManager check logs";
+    }
+    return data;
   };
 
   tableTsDefinitions?: string;
@@ -223,7 +215,8 @@ export class DboBuilder {
   };
 
   destroy = async () => {
-    return this._pubSubManager?.destroy();
+    const manager = await this.getPubSubManagerPromise;
+    return manager?.destroy();
   };
 
   computedJoins: ComputedJoinDefinition[] = [];

@@ -3,7 +3,8 @@ import * as fs from "fs";
 import { pipeline } from "node:stream/promises";
 import { join } from "path";
 import { pickKeys, type ALLOWED_CONTENT_TYPE } from "prostgles-types";
-import { HTTP_FAIL_CODES, removeExpressRoute } from "../Auth/AuthHandler";
+import { HTTP_FAIL_CODES } from "../Auth/AuthHandler";
+import { registerExpressRoutes } from "../Auth/utils/removeExpressRoute";
 import type { DB } from "../initProstgles";
 import type { Prostgles } from "../Prostgles";
 import type { FileTableConfig } from "../ProstglesTypes";
@@ -34,7 +35,7 @@ export const setupFileServeHandler = (
   const fileServeRoute = getFileServeRoute(config);
   const fileRouteExpress = fileServeRoute + "/:id";
 
-  app.get(fileRouteExpress, async (req, res) => {
+  const serveFile: e.RequestHandler = async (req, res) => {
     try {
       const { id } = req.params;
       if (typeof id !== "string" || !id) {
@@ -144,12 +145,11 @@ export const setupFileServeHandler = (
       console.log(e);
       res.status(HTTP_FAIL_CODES.BAD_REQUEST).send("Invalid/disallowed file");
     }
-  });
-
-  const destroy = () => {
-    removeExpressRoute(app, [fileRouteExpress]);
   };
 
+  const destroy = registerExpressRoutes(app, () => {
+    app.get(fileRouteExpress, serveFile);
+  });
   return { destroy };
 };
 

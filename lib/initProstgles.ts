@@ -5,7 +5,6 @@ import type pgPromise from "pg-promise";
 import type pg from "pg-promise/typescript/pg-subset";
 import type { MaybePromise, SQLHandler, TableSchema } from "prostgles-types";
 import type { SessionUser } from "./Auth/AuthTypes";
-import { removeExpressRoutesTest } from "./Auth/utils/removeExpressRoute";
 import { DBEventsManager } from "./DBEventsManager";
 import type { DboBuilder } from "./DboBuilder/DboBuilder";
 import type { DBHandlerServer } from "./DBSchemaBuilder/DBSchemaBuilder";
@@ -14,6 +13,7 @@ import type { DBHandlerServerInternal, Prostgles } from "./Prostgles";
 import { getIsSuperUser } from "./Prostgles";
 import type { ProstglesInitOptions } from "./ProstglesTypes";
 import type { PermissionScope } from "./PublishParser/PublishParser";
+import { deleteDisconnectedApps } from "./PubSubManager/orphanTriggerCheck";
 import { SchemaWatch } from "./SchemaWatch/SchemaWatch";
 import { updateConfiguration, type clientOnlyUpdateKeys } from "./updateConfiguration";
 import { sleep } from "./utils/utils";
@@ -164,16 +164,6 @@ export const initProstgles = async function (
 ): Promise<InitResult<void, SessionUser, any>> {
   this.checkNotDestroyed();
   this.loaded = false;
-  const expressApp =
-    this.opts.fileTable?.expressApp ??
-    this.opts.restApi?.expressApp ??
-    this.opts.auth?.loginSignupConfig?.app;
-
-  /** Crucial in ensuring the runtime version of express works as expected */
-  if (expressApp) {
-    await removeExpressRoutesTest(expressApp);
-  }
-
   if (!this.db) {
     let existingAppName = "";
     let connString = "";
@@ -214,29 +204,26 @@ export const initProstgles = async function (
       },
     });
 
-    this.adminClient = await getAdminClient(db);
-
-    /** Drop stale triggers */
-    await db
-      .any(
-        `
-      WITH active_app_ids AS (
-        SELECT DISTINCT (string_to_array(application_name, ' '))[2] AS app_id
-        FROM pg_stat_activity
-        WHERE application_name LIKE 'prostgles %'
-      )
-      DELETE FROM prostgles.app_triggers
-      WHERE app_id NOT IN (SELECT app_id FROM active_app_ids)
-      AND app_id != $1
-      `,
-        [this.appId],
-      )
-      .catch(() => {});
-
     this.dbForSchema = db;
     this.db = deferDbQueries(db, () => this.schemaReady);
     this.pgp = pgp;
-    this.isSuperUser = await getIsSuperUser(db);
+    try {
+      this.adminClient = getAdminClient(db);
+      await this.adminClient.query("SELECT 1");
+      this.isSuperUser = await getIsSuperUser(db);
+      /* Clean up crashed servers even if this instance never subscribes. */
+      const hasPubSub =
+        !this.opts.disableRealtime &&
+        (await db.oneOrNone<{}>(
+          "SELECT 1 FROM information_schema.tables WHERE table_schema = 'prostgles' AND table_name = 'data_notifications'",
+        ));
+      if (hasPubSub) {
+        await deleteDisconnectedApps(db);
+      }
+    } catch (error) {
+      await cleanupFailedInit(this);
+      throw error;
+    }
   }
   this.checkDb();
 
@@ -244,13 +231,12 @@ export const initProstgles = async function (
   const pgp = this.pgp;
   if (!pgp) throw new Error("Database connection is not initialized");
 
+  let tableConfigurator: Prostgles["tableConfigurator"];
   try {
     await this.cleanupContext();
 
     await this.tableConfigurator?.destroy();
-    await this.initTableConfig(reason);
-    const tableConfigurator = this.tableConfigurator;
-    if (!tableConfigurator) throw new Error("Table configurator is not initialized");
+    tableConfigurator = await this.initTableConfig(reason);
     await tableConfigurator.setTableOnMounts();
     // onMount may create additional targets; validate joins against the completed schema.
     await tableConfigurator.refresh();
@@ -270,10 +256,7 @@ export const initProstgles = async function (
 
       /* 3.9 Check auth config */
       this.initAuthHandler();
-
-      /* 4. Set publish and auth listeners */
       this.initPublishParser();
-      this.setupSocketIO();
     } else if (this.opts.auth) {
       throw "Auth config does not work without publish";
     }
@@ -281,6 +264,9 @@ export const initProstgles = async function (
     this.dbEventsManager = new DBEventsManager(db, pgp);
 
     await this.writeDBSchema();
+    if (this.opts.publish && !this.destroyed) {
+      this.setupSocketIO();
+    }
 
     /* 5. Finish init and provide DBO object */
     try {
@@ -335,33 +321,7 @@ export const initProstgles = async function (
       },
       getFieldsWithTypes: this.dboBuilder.getDetailedFieldInfo,
       restart: () => this.init(onReady, { type: "prgl.restart" }),
-      destroy: async () => {
-        if (this.destroyed) return true;
-        console.log("destroying prgl instance");
-        this.destroyed = true;
-        await this.schemaWatch?.destroy();
-        if (this.opts.io) {
-          this.opts.io.off("connection", this.onSocketConnected);
-          // Close transports so clients can reconnect, but keep the caller's server reusable.
-          for (const socket of this.opts.io.sockets.sockets.values()) {
-            socket.conn.close();
-          }
-        }
-        this.restApi?.destroy();
-        await this.cleanupContext();
-        this.destroyExecutionContext();
-        await this.dboBuilder.destroy();
-        this.authHandler.destroy();
-        await this.tableConfigurator?.destroy();
-        this.dbo = undefined;
-        this.db = undefined;
-        this.dbForSchema = undefined;
-        await db.$pool.end();
-        await this.adminClient?.end().catch(() => {});
-        this.adminClient = undefined;
-        await sleep(1000);
-        return true;
-      },
+      destroy: () => destroyInstance(this, "shutdown"),
       getClientDBHandlers: async <ClientSchema = void>(
         clientReq: ClientDBHandlerRequest,
         scope: PermissionScope | undefined,
@@ -370,8 +330,60 @@ export const initProstgles = async function (
 
     return initResult;
   } catch (e: any) {
-    await this.cleanupContext();
+    /* Failed restarts keep the connection available for a corrected configuration. */
+    if (reason.type === "init") {
+      await cleanupFailedInit(this);
+    } else {
+      /* A newer restart may already own the active context. */
+      if (this.tableConfigurator === tableConfigurator) {
+        await this.cleanupContext();
+      }
+      await tableConfigurator?.destroy();
+    }
     console.trace(e);
     throw "init issues: " + (e as Error).toString();
   }
+};
+
+const cleanupFailedInit = (instance: Prostgles) =>
+  destroyInstance(instance, "failed init").catch((cleanupError) => {
+    console.error("Prostgles: Failed to clean up after initialization", cleanupError);
+  });
+
+const destroyInstance = async (instance: Prostgles, reason: "shutdown" | "failed init") => {
+  if (instance.destroyed) {
+    return true;
+  }
+  if (reason === "shutdown") {
+    console.log("destroying prgl instance");
+  }
+  instance.destroyed = true;
+  try {
+    await instance.schemaWatch?.destroy();
+    const { io } = instance.opts;
+    io?.off("connection", instance.onSocketConnected);
+    if (io && reason === "shutdown") {
+      /* Close transports so clients can reconnect, keeping the caller's server reusable. */
+      for (const socket of io.sockets.sockets.values()) {
+        socket.conn.close();
+      }
+    }
+    instance.restApi?.destroy();
+    await instance.cleanupContext();
+    await instance.tableConfigurator?.destroy();
+    instance.destroyExecutionContext();
+    instance.authHandler.destroy();
+    await instance._dboBuilder?.destroy();
+  } finally {
+    const { db, adminClient } = instance;
+    instance.dbo = undefined;
+    instance.dbForSchema = undefined;
+    instance.db = undefined;
+    instance.adminClient = undefined;
+    await Promise.all([db?.$pool.end(), adminClient?.end()]);
+  }
+  if (reason === "shutdown") {
+    await sleep(1000);
+  }
+  return true;
 };

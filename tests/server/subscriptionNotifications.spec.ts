@@ -8,6 +8,7 @@ import { test } from "node:test";
 import prostgles, { type ProstglesInitOptions } from "prostgles-server";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import { Prostgles, type DB } from "prostgles-server/dist/Prostgles";
+import { deleteApp } from "prostgles-server/dist/PubSubManager/deleteOrphanedTriggers";
 import { Server } from "socket.io";
 import type prostglesClient from "../client/node_modules/prostgles-client";
 import type { SubscribeParams } from "prostgles-types";
@@ -15,6 +16,186 @@ import { DELIMITER, NOTIF_TYPE } from "prostgles-server/dist/PubSubManager/PubSu
 import type { DBHandlerServerInternal } from "./serverTypes";
 
 export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServerInternal) => {
+  await test("startup without realtime needs no access to prostgles.apps", async (t) => {
+    await dbo.items!.dboBuilder.getPubSubManager();
+    const role = `notification_reader_${process.pid}`;
+    await db.none(
+      `CREATE ROLE $1~;
+       GRANT USAGE ON SCHEMA prostgles TO $1~;
+       GRANT SELECT ON prostgles.data_notifications TO $1~`,
+      [role],
+    );
+    t.after(() => db.none("DROP OWNED BY $1~; DROP ROLE $1~", [role]));
+    assert(typeof db.$cn === "object");
+    const dbConnection = { ...db.$cn, options: `-c role=${role}` };
+    const reader = await prostgles({ dbConnection, disableRealtime: true, onReady: () => {} });
+    try {
+      await reader._db.one(`
+        SELECT 1 WHERE has_table_privilege('prostgles.data_notifications', 'SELECT')
+        AND NOT has_table_privilege('prostgles.apps', 'SELECT')
+      `);
+    } finally {
+      await reader.destroy();
+    }
+  });
+
+  await test("shutdown isolates long table names and retries timed-out cleanup", async (t) => {
+    const manager = await dbo.items!.dboBuilder.getPubSubManager();
+    const prefix = "subscription_tables_sharing_a_long_name_prefix_";
+    const blockedTable = prefix + "blocked";
+    const freeTable = prefix + "free";
+    await db.none("CREATE TABLE $1~ (id int PRIMARY KEY); CREATE TABLE $2~ (id int PRIMARY KEY)", [
+      blockedTable,
+      freeTable,
+    ]);
+    t.after(() => db.none("DROP TABLE $1~, $2~", [blockedTable, freeTable]));
+    const server = new Prostgles({ dbConnection: db.$cn, onReady: () => {} });
+    const instance = await server.init(() => {}, { type: "init" });
+    t.after(async () => {
+      await instance.destroy();
+    });
+    for (const tableName of [blockedTable, freeTable]) {
+      await instance.db[tableName]!.subscribe!({}, { skipFirst: true }, () => {});
+    }
+    await db.tx(async (holder) => {
+      await holder.none("LOCK TABLE $1~ IN ROW EXCLUSIVE MODE", [blockedTable]);
+      await assert.rejects(
+        Promise.race([instance.destroy(), delay(3000, undefined, { ref: false })]),
+        AggregateError,
+      );
+      await holder.one(
+        `SELECT 1 FROM prostgles.apps JOIN prostgles.app_triggers ON app_id = id
+         WHERE id = $1 AND table_name = $2`,
+        [server.appId, blockedTable],
+      );
+      const enabledTriggers = await holder.any<{ table_name: string; count: number }>(
+        `SELECT tgrelid::regclass::text AS table_name, count(*)::int FROM pg_trigger
+         WHERE tgrelid IN ($1::regclass, $2::regclass) AND tgenabled = 'O' GROUP BY tgrelid`,
+        [blockedTable, freeTable],
+      );
+      assert.deepEqual(enabledTriggers, [{ table_name: blockedTable, count: 3 }]);
+      /* The next writer must not upgrade its table lock to clean up the dead app. */
+      await db.tx((writer) =>
+        writer.none("SET LOCAL lock_timeout = '1s'; INSERT INTO $1~ VALUES (1)", [blockedTable]),
+      );
+    });
+    const checkInterval = manager.appCheckFrequencyMS;
+    manager.appCheckFrequencyMS = 100;
+    t.after(() => {
+      manager.appCheckFrequencyMS = checkInterval;
+    });
+    await waitFor(
+      () =>
+        db.one<boolean>(
+          `SELECT NOT EXISTS (
+            SELECT 1 FROM pg_trigger WHERE tgrelid = $1::regclass AND tgenabled <> 'D'
+          ) AND NOT EXISTS (SELECT 1 FROM prostgles.apps WHERE id = $2) AS cleaned`,
+          [blockedTable, server.appId],
+          ({ cleaned }) => cleaned,
+        ),
+      "Orphaned triggers stayed enabled after the writer released its lock",
+    );
+    await db.none("SELECT 1 FROM prostgles.app_triggers WHERE app_id = $1", [server.appId]);
+  });
+
+  await test("shutdown handles concurrent subscriptions and renamed tables", async (t) => {
+    const items = dbo.items!;
+    await items.dboBuilder.getPubSubManager();
+    await db.none("CREATE TABLE shutdown_items (id int PRIMARY KEY)");
+    const server = new Prostgles({ dbConnection: db.$cn, onReady: () => {} });
+    const instance = await server.init(() => {}, { type: "init" });
+    t.after(async () => {
+      await instance.destroy();
+      await db.none("DROP TABLE IF EXISTS shutdown_items, renamed_shutdown_items");
+    });
+    await instance.db.items!.subscribe!({}, { skipFirst: true }, () => {});
+    await instance.db.shutdown_items!.subscribe!({}, { skipFirst: true }, () => {});
+    await db.none("ALTER TABLE shutdown_items RENAME TO renamed_shutdown_items");
+
+    const filter = { name: "subscribed-during-shutdown" };
+    let received = false;
+    const { shutdown, subscription } = await db.tx(async (writer) => {
+      /* Hold the last subscriber's DISABLE TRIGGER until a second app is registering. */
+      await writer.none("LOCK TABLE items IN ROW EXCLUSIVE MODE");
+      const shutdown = instance.destroy();
+      await waitFor(
+        () =>
+          writer
+            .oneOrNone("SELECT 1 FROM pg_locks WHERE relation = 'items'::regclass AND NOT granted")
+            .then(Boolean),
+        "Shutdown did not wait for the writer",
+      );
+      const subscription = items.subscribe(filter, { skipFirst: true }, ([item]) => {
+        received = item?.name === filter.name;
+      });
+      await waitFor(
+        () =>
+          writer
+            .oneOrNone("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+            .then(Boolean),
+        "Subscription did not wait for shutdown",
+      );
+      return { shutdown, subscription };
+    });
+    const [, handle] = await Promise.all([shutdown, subscription]);
+    t.after(async () => {
+      await handle.unsubscribe();
+      await items.delete(filter);
+    });
+    await db.none("SELECT 1 FROM prostgles.apps WHERE id = $1", [server.appId]);
+    await db.none("SELECT 1 FROM prostgles.app_triggers WHERE app_id = $1", [server.appId]);
+    await db.none(
+      "SELECT 1 FROM pg_trigger WHERE tgrelid = 'renamed_shutdown_items'::regclass AND tgenabled <> 'D'",
+    );
+    await items.insert(filter);
+    await waitFor(() => received, "The surviving app missed the insert");
+  });
+
+  await test("registering a subscription does not deadlock orphan cleanup", async (t) => {
+    const items = dbo.items!;
+    const existing = await items.subscribe({}, { skipFirst: true }, () => {});
+    const filter = { name: "register-during-orphan-cleanup" };
+    t.after(async () => {
+      await existing.unsubscribe();
+      await items.delete(filter);
+    });
+    const orphan = await addOrphanSubscription(db, "items");
+    t.after(orphan.cleanup);
+    /* A writer and a new subscription must finish even while cleanup can't delete the orphan. */
+    await db.tx(async (holder) => {
+      await holder.one("SELECT 1 FROM prostgles.app_triggers WHERE app_id = $1 FOR UPDATE", [
+        orphan.appId,
+      ]);
+      await db.tx((writer) =>
+        writer.none("SET LOCAL lock_timeout = '1s'; INSERT INTO items (name) VALUES ($1)", [
+          filter.name,
+        ]),
+      );
+      const subscription = await items.subscribe(filter, { skipFirst: true }, () => {});
+      t.after(subscription.unsubscribe);
+    });
+  });
+
+  await test("duplicate view subscriptions reject during trigger registration", async (t) => {
+    const view = dbo.v_items!;
+    const manager = await view.dboBuilder.getPubSubManager();
+    const onData = () => {};
+    const subscribe = () => view.subscribe({}, {}, onData);
+    t.mock.method(
+      manager,
+      "addTrigger",
+      async () => {
+        await assert.rejects(subscribe(), {
+          message: "An identical subscription is still being registered",
+        });
+        throw new Error("Trigger registration failed");
+      },
+      { times: 1 },
+    );
+    await assert.rejects(subscribe(), { message: "Trigger registration failed" });
+    assert(!manager.subs.some((sub) => sub.onData === onData));
+  });
+
   await test("unsubscribing from two tables lets a writer lock them in reverse order", async () => {
     const items = await dbo.items!.subscribe({}, {}, () => {});
     const rec = await dbo.rec!.subscribe({}, {}, () => {});
@@ -51,17 +232,18 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
   });
 
   await test(
-    "subscription notifications handle rollbacks, out-of-order commits and multiple apps",
+    "subscription notifications survive upgrades, rollbacks and out-of-order commits across apps",
     { timeout: 15_000 },
     async (context) => {
-      const schema = "subscription_notifications_test";
-      const tableName = "subscription_notifications_test.records";
+      /* The full INSERT trigger name is exactly 63 bytes. */
+      const schema = "subscription_notification_e2e";
+      const tableName = `${schema}.records` as const;
       const retryPayload = `${NOTIF_TYPE.data_trigger_change}${DELIMITER}retry-test`;
       let notificationAttempts = 0;
       await db.none(`CREATE SCHEMA ${schema}; CREATE TABLE ${schema}.records (id int PRIMARY KEY)`);
       const createInstance = () =>
         prostgles<{
-          "subscription_notifications_test.records": {
+          [tableName]: {
             columns: { id: number };
           };
         }>({
@@ -92,6 +274,14 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
         );
       try {
         for (const received of deliveries) {
+          if (instances.length === 1) {
+            await db.one("SELECT 1 FROM pg_trigger WHERE tgrelid = $1::regclass AND tgname = $2", [
+              tableName,
+              `prostgles_triggers_${tableName}_insert`,
+            ]);
+            /* Force the second server to upgrade the schema with the first still subscribed. */
+            await db.none("UPDATE prostgles.versions SET schema_md5 = 'outdated'");
+          }
           const instance = await createInstance();
           instances.push(instance);
           const app = await instance._db.one<{ id: string }>(
@@ -164,22 +354,13 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
         );
 
         await context.test("orphan cleanup does not abort concurrent writes", async () => {
-          const orphanAppId = `subscription-notifications-orphan-${process.pid}`;
+          const orphan = await addOrphanSubscription(db, tableName);
           let concurrentWrite: Promise<unknown> | undefined;
           try {
-            await db.none(
-              `
-              INSERT INTO prostgles.apps (id, check_frequency_ms, application_name)
-              VALUES ($1, 10000, $1);
-              INSERT INTO prostgles.app_triggers (app_id, table_name, condition, condition_hash, columns_info)
-              SELECT $1, table_name, condition, condition_hash, columns_info
-              FROM prostgles.app_triggers WHERE app_id = $2;
-            `,
-              [orphanAppId, appIds[0]],
-            );
             await db.tx(async (transaction) => {
-              // This write deletes the orphan app; leave that deletion uncommitted.
+              /* Hold the app deletion uncommitted while a writer tries to enqueue a change. */
               await transaction.none(`INSERT INTO ${tableName} VALUES (4)`);
+              await transaction.none("DELETE FROM prostgles.apps WHERE id = $1", [orphan.appId]);
               concurrentWrite = db
                 .none(`INSERT INTO ${tableName} VALUES (5) /* subscription orphan cleanup */`)
                 .then(
@@ -208,7 +389,7 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
             assert.equal(
               await db.one(
                 "SELECT count(*)::int AS count FROM prostgles.data_notifications WHERE app_id = $1",
-                [orphanAppId],
+                [orphan.appId],
                 ({ count }: { count: number }) => count,
               ),
               0,
@@ -216,11 +397,7 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
             );
           } finally {
             await concurrentWrite;
-            await db.none(
-              `DELETE FROM prostgles.app_triggers WHERE app_id = $1;
-               DELETE FROM prostgles.apps WHERE id = $1`,
-              [orphanAppId],
-            );
+            await orphan.cleanup();
           }
         });
 
@@ -258,7 +435,7 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
   );
 
   await test(
-    "subscription notifications recover subscriptions and syncs after reconnection",
+    "subscription notifications recover subscriptions and syncs after orphan cleanup and reconnection",
     { timeout: 20_000 },
     async (context) => {
       const schema = "subscription_reconnect_test";
@@ -475,7 +652,7 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
           "Previous subscription notifications did not drain",
         );
         await client.db[tableName]!.subscribe!(
-          {},
+          { id: 1 },
           {
             select: ["id", "last_updated"],
             orderBy: { last_updated: 1 },
@@ -502,7 +679,11 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
         const { pid } = await listener.connection!.one<{ pid: number }>(
           "SELECT pg_backend_pid() AS pid",
         );
-        // Discard the committed notification, as an unlogged queue does after a crash.
+        /* Simulate a peer removing this app while its connections are down. */
+        const { xmin } = await db.one<{ xmin: string }>(
+          "SELECT xmin FROM prostgles.apps WHERE id = $1",
+          [server.appId],
+        );
         await db.tx((transaction) =>
           transaction.none(
             `
@@ -514,6 +695,9 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
         );
         await delay(150);
         assert.deepEqual(received, { subscription: 1, sync: 1 });
+        await deleteApp({ db, appId: server.appId, disconnectedVersion: xmin });
+        await db.none("SELECT 1 FROM prostgles.apps WHERE id = $1", [server.appId]);
+        await db.none("SELECT 1 FROM prostgles.app_triggers WHERE app_id = $1", [server.appId]);
         failRefresh = true;
         await db.one("SELECT pg_terminate_backend($1)", [pid]);
         await waitFor(
@@ -527,6 +711,8 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
           true,
           "Database recovery must preserve the client socket",
         );
+        /* A second peer can still be processing the old registration after reconnect. */
+        await deleteApp({ db, appId: server.appId, disconnectedVersion: xmin });
         await db.none(`UPDATE ${tableName} SET last_updated = 3`);
         await waitFor(
           () => received.subscription === 3 && received.sync === 3,
@@ -547,6 +733,25 @@ export const testSubscriptionNotifications = async (db: DB, dbo: DBHandlerServer
       }
     },
   );
+};
+
+const addOrphanSubscription = async (db: DB, tableName: string) => {
+  const appId = `subscription-notifications-orphan-${process.pid}`;
+  await db.none(
+    `INSERT INTO prostgles.apps (id, check_frequency_ms, application_name)
+     VALUES ($1, 10000, $1);
+     INSERT INTO prostgles.app_triggers (app_id, table_name, condition, condition_hash, columns_info)
+     SELECT $1, table_name, condition, condition_hash, columns_info
+     FROM prostgles.app_triggers WHERE table_name = $2 LIMIT 1`,
+    [appId, tableName],
+  );
+  const cleanup = () =>
+    db.none(
+      `DELETE FROM prostgles.app_triggers WHERE app_id = $1;
+       DELETE FROM prostgles.apps WHERE id = $1`,
+      [appId],
+    );
+  return { appId, cleanup };
 };
 
 export const waitFor = async (

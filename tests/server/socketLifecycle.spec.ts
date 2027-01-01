@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import prostgles, { type InitResult, type ProstglesInitOptions } from "prostgles-server";
+import { getRouter } from "prostgles-server/dist/Auth/utils/removeExpressRoute";
 import type { DB } from "prostgles-server/dist/Prostgles";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import { CHANNELS, type ClientSchema, type SubscriptionChannels } from "prostgles-types";
@@ -21,6 +22,9 @@ export const testSocketLifecycle = async (db: DB) => {
     async () => {
       const app = express();
       app.use(express.json());
+      app.get("/lifecycle/health", (_req, res) => {
+        res.sendStatus(204);
+      });
       const http = createServer(app);
       const io = new Server(http, { path: "/ws-api/restart" });
       const clients: Socket[] = [];
@@ -97,6 +101,7 @@ export const testSocketLifecycle = async (db: DB) => {
           assert.equal(await closed, "transport close");
           assert(http.listening);
           assert.equal((await callHttpMethod(url)).status, 404);
+          assert.equal((await fetch(`${url}/lifecycle/health`)).status, 204);
           await assert.rejects(
             async () => await oldHandlers.clientMethods.version!.run(),
             /instance is destroyed/,
@@ -113,6 +118,32 @@ export const testSocketLifecycle = async (db: DB) => {
           clients.push(pending.socket);
           await Promise.race([once(io, "connection"), pending.schema]);
           assert.equal(io.listenerCount("connection"), 0);
+          if (cycle === 0) {
+            /* A failed schema write must leave the shared app and pending socket intact. */
+            app.get("/auth/login/help", (_req, res) => {
+              res.sendStatus(204);
+            });
+            const { getStack } = getRouter(app);
+            const previousLayers = [...getStack()];
+            const [pendingSocket] = io.sockets.sockets.values();
+            assert(pendingSocket);
+            const disconnectListeners = pendingSocket.listenerCount("disconnect");
+            await assert.rejects(
+              prostgles({
+                ...options,
+                tsGeneratedTypesDir: __filename,
+                auth: {
+                  ...options.auth,
+                  onUseOrSocketConnected: () => {},
+                  loginSignupConfig: { app, login: () => "no-match", logout: () => {} },
+                },
+              }),
+              /EEXIST|ENOTDIR/,
+            );
+            assert.equal((await fetch(`${url}/auth/login/help`)).status, 204);
+            assert.deepEqual(getStack(), previousLayers);
+            assert.equal(pendingSocket.listenerCount("disconnect"), disconnectListeners);
+          }
           instance = await prostgles({ ...options, functions: getFunctions(cycle + 1) });
           const newSchema = await pending.schema;
           assert(!newSchema.methods.some(({ name }) => name === `only${cycle}`));

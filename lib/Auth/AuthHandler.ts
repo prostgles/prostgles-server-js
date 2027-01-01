@@ -12,14 +12,13 @@ import { getClientRequestIPsInfo } from "./utils/getClientRequestIPsInfo";
 import { getSidAndUserFromRequest } from "./utils/getSidAndUserFromRequest";
 import { handleGetUserThrottled, type GetUserOrRedirected } from "./utils/handleGetUser";
 import { matchesRoute } from "./utils/matchesRoute";
-import { removeExpressRoute, removeExpressRoutesTest } from "./utils/removeExpressRoute";
-import { removeExpressRouteByName } from "./utils/upsertNamedExpressMiddleware";
+import { registerExpressRoutes, removeExpressRoute } from "./utils/removeExpressRoute";
 import {
   setCookieAndGoToReturnURLIfSet,
   validateSessionAndSetCookie,
 } from "./utils/setCookieAndGoToReturnURLIfSet";
 
-export { getClientRequestIPsInfo, removeExpressRoute, removeExpressRoutesTest };
+export { getClientRequestIPsInfo, removeExpressRoute };
 export const HTTP_FAIL_CODES = {
   UNAUTHORIZED: 401,
   NOT_FOUND: 404,
@@ -37,7 +36,6 @@ export const HTTP_SUCCESS_CODES = {
 const SID_KEY_NAME = "session_id" as const;
 export const EXPRESS_CATCH_ALL_ROUTE = "*splat"; //v5 "*splat" //v4 "*"
 export const AUTH_RETURN_URL_PARAM_NAME = "returnURL";
-export const AUTH_CACHE_CONTROL_MIDDLEWARE_NAME = "prostglesAuthCacheControl";
 export const AUTH_ROUTES = {
   login: "/login",
   loginWithProvider: "/oauth",
@@ -69,6 +67,7 @@ export class AuthHandler {
   protected readonly prostgles: Prostgles;
   protected readonly config: AuthConfig | undefined;
   private readonly socketSessions = new SocketSessionCache();
+  private readonly removeRoutes: (() => void) | undefined;
 
   get dbHandles() {
     const { dbo, db } = this.prostgles;
@@ -83,8 +82,13 @@ export class AuthHandler {
     this.prostgles = prostgles;
     const config = prostgles.opts.auth;
     this.config = config;
-    if (config) {
-      this.init(config);
+    if (this.sidKeyName === "sid") {
+      throw "sidKeyName cannot be 'sid' due to collision with socket.io";
+    }
+    if (config?.loginSignupConfig) {
+      this.removeRoutes = registerExpressRoutes(config.loginSignupConfig.app, () => {
+        setupAuthRoutes.call(this, config);
+      });
     }
   }
 
@@ -95,8 +99,6 @@ export class AuthHandler {
   get authRoutes() {
     return getAllAuthRoutes(this.config?.loginSignupConfig);
   }
-
-  init = setupAuthRoutes.bind(this);
 
   validateSid = (sid: string | undefined) => {
     if (!sid) return undefined;
@@ -165,28 +167,7 @@ export class AuthHandler {
 
   destroy = () => {
     this.socketSessions.destroy();
-    const app = this.config?.loginSignupConfig?.app;
-    if (app) {
-      removeExpressRouteByName(app, AUTH_CACHE_CONTROL_MIDDLEWARE_NAME);
-    }
-    const {
-      login,
-      logout,
-      magicLinkWithId: magicLinksIdParam,
-      loginWithProvider,
-      emailRegistration,
-      magicLinks,
-    } = getAllAuthRoutes(this.config?.loginSignupConfig);
-
-    removeExpressRoute(app, [
-      login,
-      logout,
-      magicLinksIdParam,
-      EXPRESS_CATCH_ALL_ROUTE,
-      loginWithProvider,
-      emailRegistration,
-      magicLinks,
-    ]);
+    this.removeRoutes?.();
   };
 
   login = login.bind(this);

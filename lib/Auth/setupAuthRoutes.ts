@@ -1,26 +1,17 @@
 import type { RequestHandler } from "express";
 import type { AuthHandler } from "./AuthHandler";
-import {
-  AUTH_CACHE_CONTROL_MIDDLEWARE_NAME,
-  getAuthRoutesBasePath,
-  getClientRequestIPsInfo,
-} from "./AuthHandler";
+import { getAuthRoutesBasePath, getClientRequestIPsInfo } from "./AuthHandler";
 import { setCatchAllRequestHandler } from "./endpoints/setCatchAllRequestHandler";
 import { setLoginRequestHandler } from "./endpoints/setLoginRequestHandler";
 import { setLogoutRequestHandler } from "./endpoints/setLogoutRequestHandler";
 import { setMagicLinkOrOTPRequestHandler } from "./endpoints/setMagicLinkOrOTPRequestHandler";
 import { setOAuthRequestHandlers } from "./endpoints/setOAuthRequestHandlers";
 import { setRegisterRequestHandler } from "./endpoints/setRegisterRequestHandler";
-import { upsertNamedExpressMiddleware } from "./utils/upsertNamedExpressMiddleware";
 import { setupUserContextMiddleware } from "./middleware/userContextMiddleware";
 import type { AuthConfig } from "./AuthTypes";
 
 export function setupAuthRoutes(this: AuthHandler, config: AuthConfig) {
   const { loginSignupConfig, onUseOrSocketConnected } = config;
-
-  if (this.sidKeyName === "sid") {
-    throw "sidKeyName cannot be 'sid' due to collision with socket.io";
-  }
 
   if (!loginSignupConfig) {
     return;
@@ -37,15 +28,10 @@ export function setupAuthRoutes(this: AuthHandler, config: AuthConfig) {
   }
 
   const authRoutesBasePath = getAuthRoutesBasePath(loginSignupConfig);
-  upsertNamedExpressMiddleware(
-    app,
-    (_req, res, next) => {
-      res.set("Cache-Control", "no-store");
-      next();
-    },
-    AUTH_CACHE_CONTROL_MIDDLEWARE_NAME,
-    authRoutesBasePath,
-  );
+  app.use(authRoutesBasePath, (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
   setupUserContextMiddleware.bind(this)(app);
 
   if (signupWithEmail) {
@@ -77,7 +63,7 @@ export function setupAuthRoutes(this: AuthHandler, config: AuthConfig) {
       }
       next();
     };
-    upsertNamedExpressMiddleware(app, prostglesUseMiddleware, "prostglesOnUseOrSocketConnected");
+    app.use(prostglesUseMiddleware);
   }
 
   if (onMagicLinkOrOTP) {

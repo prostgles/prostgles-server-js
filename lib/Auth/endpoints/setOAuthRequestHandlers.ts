@@ -11,7 +11,6 @@ import type { AuthHandler } from "../AuthHandler";
 import { HTTP_FAIL_CODES } from "../AuthHandler";
 import type { AuthProviderUserData, LoginWithOAuthConfig } from "../AuthTypes";
 import { getClientRequestIPsInfo } from "../utils/getClientRequestIPsInfo";
-import { upsertNamedExpressMiddleware } from "../utils/upsertNamedExpressMiddleware";
 import type { LoginResponseHandler } from "./setLoginRequestHandler";
 export function setOAuthRequestHandlers(
   this: AuthHandler,
@@ -24,7 +23,7 @@ export function setOAuthRequestHandlers(
     return;
   }
 
-  upsertNamedExpressMiddleware(app, passport.initialize(), "prostglesPassportMiddleware");
+  app.use(passport.initialize());
 
   getObjectEntries(OAuthProviders).forEach(([providerName, providerConfig]) => {
     if (!providerConfig?.clientID) {

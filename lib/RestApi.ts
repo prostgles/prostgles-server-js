@@ -1,6 +1,7 @@
 import type { Express } from "express";
-import { HTTP_FAIL_CODES, removeExpressRoute } from "./Auth/AuthHandler";
+import { HTTP_FAIL_CODES } from "./Auth/AuthHandler";
 import type { ExpressReq, ExpressRes } from "./Auth/AuthTypes";
+import { registerExpressRoutes } from "./Auth/utils/removeExpressRoute";
 import { getSerializedClientErrorFromPGError } from "./DboBuilder/DboBuilder";
 import type { Prostgles } from "./Prostgles";
 import { runClientMethod, runClientRequest, runClientSqlRequest } from "./runClientRequest";
@@ -51,6 +52,7 @@ export class RestApi {
   };
   expressApp: e.Express;
   path = "/api";
+  destroy: VoidFunction;
   constructor({ path, prostgles, expressApp }: RestApiConfig & { prostgles: Prostgles }) {
     if (isDefined(path) && !path.trim()) {
       throw new Error("path cannot be empty");
@@ -67,19 +69,14 @@ export class RestApi {
     this.expressApp = expressApp;
     /** Must check if json parser is loaded */
 
-    this.expressApp.post(this.routes.db, this.onPostTableCommand);
-    this.expressApp.post(this.routes.sql, this.onPostSql);
-    this.expressApp.post(this.routes.methods, this.onPostMethod);
-    this.expressApp.post(this.routes.schema, this.onPostSchema);
+    this.destroy = registerExpressRoutes(expressApp, () => {
+      expressApp.post(this.routes.db, this.onPostTableCommand);
+      expressApp.post(this.routes.sql, this.onPostSql);
+      expressApp.post(this.routes.methods, this.onPostMethod);
+      expressApp.post(this.routes.schema, this.onPostSchema);
+    });
   }
 
-  destroy = () => {
-    this.expressApp.removeListener(this.routes.db, this.onPostTableCommand);
-    this.expressApp.removeListener(this.routes.sql, this.onPostSql);
-    this.expressApp.removeListener(this.routes.methods, this.onPostMethod);
-    this.expressApp.removeListener(this.routes.schema, this.onPostSchema);
-    removeExpressRoute(this.expressApp, [this.path]);
-  };
   onPostMethod = async (req: ExpressReq, res: ExpressRes) => {
     const { name = "" } = req.params;
     const input = req.body;

@@ -13,8 +13,8 @@ import type { PostgresNotifListenManager } from "../PostgresNotifListenManager";
 import type { DB } from "../Prostgles";
 import { addSync } from "./addSync";
 import { addTrigger, type AddTriggerParams } from "./addTrigger";
-import { deleteOrphanedTriggers } from "./deleteOrphanedTriggers";
-import { initPubSubManager } from "./init/initPubSubManager";
+import { deleteApp, deleteOrphanedTriggers } from "./deleteOrphanedTriggers";
+import { initPubSubManager, registerApp } from "./init/initPubSubManager";
 import { initialiseEventTriggers } from "./initialiseEventTriggers";
 import { refreshTriggers } from "./refreshTriggers";
 
@@ -42,11 +42,10 @@ import type { SyncTableInfo, WAL } from "prostgles-types/dist/WAL";
 
 export type BasicCallback = (err?: any, res?: any) => void;
 
-export type SyncParams = {
+export type SyncParams = AddTriggerParams & {
   socket_id: string;
   sid: string | undefined;
   channel_name: string;
-  table_name: string;
   table_rules: ParsedTableRule;
   synced_field: string;
   id_fields: string[];
@@ -55,7 +54,6 @@ export type SyncParams = {
   params: {
     select: FieldFilter;
   };
-  condition: string;
   wal?: WAL;
   throttle?: number;
   lr?: AnyObject;
@@ -154,7 +152,7 @@ export type Subscription = Pick<
   | "table_rules"
   | "localParams"
 > & {
-  triggers: [AddTriggerParams, ...AddTriggerParams[]];
+  triggers: AddTriggerParams[];
 };
 
 export type TableTriggerInfo = {
@@ -175,8 +173,14 @@ export type PubSubManagerTriggers = Map<string, Map<number, TableTriggerInfo>>;
 export class PubSubManager {
   public static create = async (dboBuilder: DboBuilder) => {
     const instance = new PubSubManager(dboBuilder);
-    const result = await initPubSubManager.bind(instance)();
-    return result;
+    try {
+      return await initPubSubManager.call(instance);
+    } catch (error) {
+      await instance.destroy().catch((cleanupError) => {
+        console.error("Failed to clean up PubSubManager", cleanupError);
+      });
+      throw error;
+    }
   };
 
   appInfoWasInserted = false;
@@ -217,17 +221,21 @@ export class PubSubManager {
     log("Created PubSubManager");
   }
   appCheckFrequencyMS = 10 * 1000;
-  appCheck?: ReturnType<typeof setInterval>;
   stopDataNotificationPolling: (() => Promise<void>) | undefined;
 
   destroyed = false;
   destroy = async () => {
     this.destroyed = true;
-    if (this.appCheck) {
-      clearInterval(this.appCheck);
-    }
+    clearTimeout(this.deletingOrphanedTriggers?.timeout);
+    this.deletingOrphanedTriggers = undefined;
     await this.stopDataNotificationPolling?.();
+    await this.triggerCleanup;
+    await Promise.allSettled(this.pendingTriggerRegistrations);
     await this.postgresNotifListenManager?.destroy();
+    if (this.appInfoWasInserted) {
+      /* Schema setup can reject deferred application queries. */
+      await deleteApp({ db: this.dboBuilder.prostgles.dbForSchema ?? this.db, appId: this.appId });
+    }
     await this._log({
       type: "syncOrSub",
       command: "postgresNotifListenManager.destroy",
@@ -245,8 +253,6 @@ export class PubSubManager {
     return true;
   };
 
-  appChecking = false;
-  checkedListenerTableCond?: string[];
   initialiseEventTriggers = initialiseEventTriggers.bind(this);
 
   getClientSubs({
@@ -405,24 +411,22 @@ export class PubSubManager {
   addSub = (...args: Parameters<typeof addSub>) =>
     this.registerTriggers(() => addSub.apply(this, args));
 
-  getActiveListeners = (): { table_name: string; condition: string }[] => {
-    const activeListeners: { table_name: string; condition: string }[] = [];
-    const upsert = (t: string, c: string) => {
-      if (!activeListeners.find((r) => r.table_name === t && r.condition === c)) {
-        activeListeners.push({ table_name: t, condition: c });
+  getActiveListeners = (): AddTriggerParams[] => [
+    ...this.syncs,
+    ...this.subs.flatMap((sub) => sub.triggers),
+  ];
+
+  restoreRegistrations = async () => {
+    /* A peer may have removed all or part of our registrations while PostgreSQL was unreachable. */
+    await registerApp(this);
+    await this.initialiseEventTriggers();
+    await Promise.allSettled(this.pendingTriggerRegistrations);
+    await this.registerTriggers(async () => {
+      for (const trigger of this.getActiveListeners()) {
+        await this.addTrigger(trigger, { socket: undefined, refresh: false });
       }
-    };
-    this.syncs.map((s) => {
-      upsert(s.table_name, s.condition);
+      await this.refreshTriggers();
     });
-
-    this.subs.forEach((s) => {
-      s.triggers.forEach((trg) => {
-        upsert(trg.table_name, trg.condition);
-      });
-    });
-
-    return activeListeners;
   };
 
   /**
@@ -446,6 +450,9 @@ export class PubSubManager {
       }
     | undefined;
   deleteOrphanedTriggers = (latestTableNames: Set<string>) => {
+    if (this.destroyed) {
+      return;
+    }
     this.deletingOrphanedTriggers ??= {
       tableNames: latestTableNames,
       timeout: setTimeout(() => {
@@ -467,6 +474,9 @@ export class PubSubManager {
   };
 
   private registerTriggers = <T>(register: () => Promise<T>): Promise<T> => {
+    if (this.destroyed) {
+      return Promise.reject(new Error("PubSubManager is destroyed"));
+    }
     const result = this.triggerCleanup.then(register);
     this.pendingTriggerRegistrations.add(result);
     const settled = () => {

@@ -888,9 +888,13 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
         };
         config.storageClient = cloud;
         const app = express();
+        const fileServePath = "/storage-cloud";
+        app.delete(`${fileServePath}/:id`, (_req, res) => {
+          res.sendStatus(204);
+        });
         const { destroy } = setupFileServeHandler(
           db,
-          { ...config, fileServePath: "/storage-cloud" },
+          { ...config, fileServePath },
           cloud,
           app,
           files.dboBuilder.prostgles,
@@ -902,7 +906,7 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
         const html = { data: Buffer.from("<p>Cloud report</p>"), original_name: "report.html" };
         let row = await files.insert(html, { returning: "*" });
         assert.equal(row.local_file_path, null);
-        const url = `http://127.0.0.1:${address.port}/storage-cloud/${row.id}`;
+        const url = `http://127.0.0.1:${address.port}${fileServePath}/${row.id}`;
         try {
           const firstKey = row.storage_key;
           /* Older rows can already have a signed URL that serves the file inline. */
@@ -950,6 +954,10 @@ export const testFileStorage = async (dbo: DBHandlerServerInternal, db: DB) => {
             (await fetchStoredFile(`${url}?version=2`)).headers.get("location"),
             getObjectUrl(row.storage_key),
           );
+          /* Unmounting the download route preserves the caller's handler on the same path. */
+          destroy();
+          assert.equal((await fetchStoredFile(url)).status, 404);
+          assert.equal((await fetch(url, { method: "DELETE" })).status, 204);
           await files.delete({ id: row.id });
           assert.equal(objects.size, 0);
         } finally {
