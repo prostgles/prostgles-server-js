@@ -4,7 +4,7 @@ import { createJobsAPI } from "./createJobsAPI";
 import { runJob } from "./runJob";
 import { jobError } from "./jobUtils";
 import { getJobTableHandler } from "./getJobTableHandler";
-import { claimJob } from "./claimJob";
+import { claimJob, getJobNamesToClaim } from "./claimJob";
 import { enqueueSchedules, type JobSchedule } from "./enqueueSchedules";
 import { getJobTableName, validateJobDefinitions, type DependentJobs } from "./getJobDefinition";
 import { validateJobControlBindings } from "./getJobControlBinding";
@@ -87,31 +87,47 @@ export class JobManager {
 
   private tick = async () => {
     const { prostgles } = this;
-    if (!prostgles.loaded || !prostgles.opts.jobs || this.stopped) return;
+    const isStopping = () => this.stopped || prostgles.destroyed;
+    if (!prostgles.loaded || !prostgles.opts.jobs || isStopping()) {
+      return;
+    }
     await enqueueSchedules(prostgles, this.schedules);
     this.pendingChildOffset = await startPendingJobs(
       prostgles,
       this.pendingChildOffset,
-      () => this.stopped || prostgles.destroyed,
+      isStopping,
     );
-    for (const [name, definition] of Object.entries(prostgles.opts.jobs.definitions)) {
+    if (isStopping()) {
+      return;
+    }
+    const { definitions } = prostgles.opts.jobs;
+    const candidates = await getJobNamesToClaim(prostgles, Object.keys(definitions));
+    for (const [name, definition] of Object.entries(definitions)) {
+      if (!candidates.has(name)) {
+        continue;
+      }
       for (let index = 0; index < (definition.concurrency ?? 1); index++) {
-        // stop() can run while a preceding claim is pending.
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (this.stopped) return;
+        if (isStopping()) {
+          return;
+        }
         const job = await claimJob(prostgles, name);
-        if (!job) break;
+        if (!job) {
+          break;
+        }
         const controller = new AbortController();
-        // stop() may have started while the claim was in flight.
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        if (this.stopped) controller.abort(new Error("Job runner stopping"));
-        const work = runJob(prostgles, job, controller, () => this.stopped)
+        const stoppedDuringClaim = isStopping();
+        if (stoppedDuringClaim) {
+          controller.abort(new Error("Job runner stopping"));
+        }
+        /* Already running jobs can finish while destroy() waits for schema cleanup. */
+        const shouldRelease = () => stoppedDuringClaim || this.stopped;
+        const work = runJob(prostgles, job, controller, shouldRelease)
           .catch((error: unknown) => console.error("Job run failed", jobError(error)))
           .finally(() => this.running.delete(controller));
         this.running.set(controller, work);
       }
     }
-    if (this.retention.length && Date.now() >= this.nextRetentionCleanup) {
+    if (!isStopping() && this.retention.length && Date.now() >= this.nextRetentionCleanup) {
       this.nextRetentionCleanup = Date.now() + 60_000;
       await pruneJobs(prostgles, this.retention);
     }

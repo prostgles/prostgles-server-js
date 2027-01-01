@@ -1376,6 +1376,49 @@ export const testBackgroundJobs = async (parentDb: DB) => {
           await status((await records())[2]!.id, "succeeded");
         },
       );
+      await t.test("heartbeats and repeated cancellation avoid redundant writes", async (t) => {
+        const { job } = await insert({ mode: "block" });
+        await eventually(() => blocked.has(job.id));
+        const readLease = async () => (await instance!.jobs.get(job.id))?.locked_until;
+        const initialLease = await readLease();
+        assert(initialLease);
+        await delay(500);
+        assert.deepEqual(await readLease(), initialLease);
+
+        /* A second pool checkout can leave the renewal queued until after expiry. */
+        const heartbeatTasks: (pgPromise.ITaskContext | undefined)[] = [];
+        const trackHeartbeat = ({ values, ctx }: pgPromise.IEventContext) => {
+          if (isObject(values) && values.jobId === job.id && values.leaseToken) {
+            heartbeatTasks.push(ctx);
+          }
+        };
+        t.mock.method(instance!._db.$config.options, "query", trackHeartbeat, {});
+
+        /* Bring renewal forward without waiting for a third of the lease. */
+        await db.none(
+          `UPDATE ${queue} SET locked_until = clock_timestamp() + interval '15 seconds' WHERE id = \${id}`,
+          { id: job.id },
+        );
+        await eventually(async () => {
+          const renewed = await readLease();
+          return !!renewed && new Date(renewed) > new Date(initialLease);
+        });
+        assert(
+          heartbeatTasks.some((task, index) => task && task === heartbeatTasks[index + 1]),
+          "The lease check and renewal must share one pool checkout",
+        );
+
+        await instance!.db.tx(async (dbx, tx) => {
+          const jobs = instance!.jobs.withTransaction(dbx);
+          const rowVersion = () =>
+            tx.one<{ ctid: string }>(`SELECT ctid FROM ${queue} WHERE id = \${id}`, { id: job.id });
+          await jobs.cancel(job.id);
+          const cancelled = await rowVersion();
+          await jobs.cancel(job.id);
+          assert.deepEqual(await rowVersion(), cancelled);
+        });
+        await status(job.id, "cancelled");
+      });
       await t.test("on.update distinguishes every update from changed fields", async (t) => {
         const watch = (on: RowTrigger<JobTestSchema, typeof table>["on"]) =>
           defineJob({ type: "row", table, on, run: async () => {} });

@@ -1,6 +1,6 @@
 import type { Prostgles } from "../Prostgles";
 import { createExecutionContext } from "../ExecutionContext";
-import type { ClaimedJob } from "./claimJob";
+import { jobLeaseDurationSQL, type ClaimedJob } from "./claimJob";
 import { getJobContext } from "./getJobContext";
 import type { JobContext, JobRecord, JobValue, ParamsSchema } from "./JobTypes";
 import {
@@ -42,28 +42,41 @@ export const runJob = async (
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let heartbeatWork = Promise.resolve();
   let finished = false;
-  const renew = () => {
-    if (finished) return;
+  const scheduleHeartbeat = () => {
+    if (finished) {
+      return;
+    }
     heartbeat = setTimeout(() => {
-      heartbeatWork = (async () => {
-        const row = await db.oneOrNone<{ cancel_requested: boolean }>(
-          `
-          UPDATE ${tableSQL} 
-            SET locked_until = clock_timestamp() + interval '30 seconds'
-          WHERE ${owned} 
-          RETURNING cancel_requested
-        `,
-          claim,
-        );
-        if (!row || row.cancel_requested)
-          controller.abort(new Error("Job cancelled or lease lost"));
-      })()
+      /* Keep the connection so a due renewal never queues behind another pool checkout. */
+      heartbeatWork = db
+        .task(async (task) => {
+          type Cancellation = Pick<JobRecord, "cancel_requested">;
+          const lease = await task.oneOrNone<Cancellation & { renew: boolean }>(
+            `SELECT cancel_requested, locked_until <= clock_timestamp() + ${jobLeaseDurationSQL} * 2 / 3 AS renew
+             FROM ${tableSQL}
+             WHERE ${owned}`,
+            claim,
+          );
+          const row =
+            lease?.renew ?
+              await task.oneOrNone<Cancellation>(
+                `UPDATE ${tableSQL}
+                 SET locked_until = clock_timestamp() + ${jobLeaseDurationSQL}
+                 WHERE ${owned}
+                 RETURNING cancel_requested`,
+                claim,
+              )
+            : lease;
+          if (!row || row.cancel_requested) {
+            controller.abort(new Error("Job cancelled or lease lost"));
+          }
+        })
         .catch((error: unknown) => controller.abort(error))
-        .finally(renew);
+        .finally(scheduleHeartbeat);
     }, 250);
     heartbeat.unref();
   };
-  renew();
+  scheduleHeartbeat();
   let failure: { error: unknown } | undefined;
   let output: JobValue = null;
   try {

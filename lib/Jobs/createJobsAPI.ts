@@ -3,6 +3,7 @@ import { createServerSideRequest } from "../Auth/utils/serverSideRequest";
 import { createExecutionContext, runJobControl } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { runClientRequest } from "../runClientRequest";
+import { cancelActiveJobs } from "./cancelActiveJobs";
 import { controlJob } from "./controlJob";
 import { enqueueJob } from "./enqueueJob";
 import { getJobTableHandler } from "./getJobTableHandler";
@@ -78,18 +79,14 @@ export const createJobsAPI = (prostgles: Prostgles, dbx: object | undefined): Jo
       ),
     cancel: (id) =>
       runInTransaction(async (transaction) => {
-        const job = await getJobTableHandler(prostgles, transaction).findOne({ id });
-        if (!job) throw new Error("Job not found");
-        await transaction.t.none(
-          `UPDATE ${prostgles.jobs.tableSQL} 
-        SET 
-          cancel_requested = TRUE,
-          status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE status END,
-          finished_at = CASE WHEN status = 'pending' THEN clock_timestamp() ELSE finished_at END
-        WHERE id = \${jobId} 
-          AND status IN ('pending', 'running')`,
-          { jobId: id },
+        const job = await getJobTableHandler(prostgles, transaction).findOne(
+          { id },
+          { select: { id: 1 } },
         );
+        if (!job) {
+          throw new Error("Job not found");
+        }
+        await cancelActiveJobs(prostgles, transaction, id);
       }),
     rerun: (id, params = {}, options) =>
       runJobStart(options?.userId, async (transaction, userId) => {

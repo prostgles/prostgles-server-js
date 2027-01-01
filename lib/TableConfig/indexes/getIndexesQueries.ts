@@ -4,7 +4,7 @@ import type { DBorTx } from "../../Prostgles";
 import { asValue } from "../../PubSubManager/PubSubManagerUtils";
 import { executeSqlWithRollback } from "../getFutureTableSchema";
 import { getPGIndexes } from "../getPGIndexes";
-import type { TableConfig } from "../TableConfigTypes";
+import type { TableConfig, TableDefinition } from "../TableConfigTypes";
 import { randomUUID } from "node:crypto";
 
 /**
@@ -17,6 +17,7 @@ export const getIndexesQueries = async (
   db: DBorTx,
   tableName: string,
   tableConf: TableConfig[string],
+  reservedIndexes: TableDefinition["indexes"],
 ) => {
   const queries: string[] = [];
   if ("indexes" in tableConf && tableConf.indexes) {
@@ -45,7 +46,8 @@ export const getIndexesQueries = async (
       const indexExistsWithDifferentComment =
         matchingIndex && matchingIndex.description !== indexDefinitionHash;
       let indexExistsWithDifferentDefinition = indexExistsWithDifferentComment;
-      if (indexExistsWithDifferentComment && !matchingIndex.description) {
+      const isReserved = reservedIndexes && Object.hasOwn(reservedIndexes, indexName);
+      if (indexExistsWithDifferentComment && (!matchingIndex.description || isReserved)) {
         const futureIndexes = await executeSqlWithRollback(db, async (t) => {
           const temporaryTable = `prostgles_index_${randomUUID().replaceAll("-", "")}`;
           await t.none(
@@ -60,20 +62,22 @@ export const getIndexesQueries = async (
             matchingIndex.indexdef === idx.indexdef &&
             matchingIndex.unique === idx.unique,
         );
+        if (isReserved && indexExistsWithDifferentDefinition) {
+          throw new Error(
+            `Index ${indexName} is reserved and has a different definition on ${tableName}`,
+          );
+        }
       }
       const indexShouldBeReplaced =
         replace ||
         (typeof replace !== "boolean" && tableConf.replaceUniqueIndexes) ||
         indexExistsWithDifferentDefinition;
-      if (indexShouldBeReplaced) {
+      /* Index names are schema-wide. Only drop an index belonging to this table. */
+      if (matchingIndex && indexShouldBeReplaced) {
         queries.push(`DROP INDEX IF EXISTS ${asName(indexName)};`);
       }
 
-      if (
-        indexExistsWithDifferentDefinition ||
-        indexShouldBeReplaced ||
-        !currIndexes.some((idx) => idx.indexname === indexName)
-      ) {
+      if (!matchingIndex || indexShouldBeReplaced) {
         if (concurrently && "ctx" in db && db.ctx.isTX) {
           throw new Error(
             `Index ${indexName} requires CREATE INDEX CONCURRENTLY, which cannot run inside a migration transaction. Create it separately before starting the application.`,
@@ -81,7 +85,7 @@ export const getIndexesQueries = async (
         }
         queries.push(indexDefinition);
         queries.push(`COMMENT ON INDEX ${asName(indexName)} IS ${asValue(indexDefinitionHash)};`);
-      } else if (!matchingIndex?.description) {
+      } else if (!matchingIndex.description) {
         queries.push(`COMMENT ON INDEX ${asName(indexName)} IS ${asValue(indexDefinitionHash)};`);
       }
     }

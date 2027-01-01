@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { getParentJobs, type PreparedJob } from "../ExecutionContext";
 import type { Prostgles } from "../Prostgles";
 import { hasUnsettledDescendantsSQL } from "./advanceJobTrees";
+import { cancelActiveJobs } from "./cancelActiveJobs";
 import { getJobDefinition } from "./getJobDefinition";
 import type { JobInsertRecord, JobRecord, JobTransaction, RuntimeJobDefinition } from "./JobTypes";
 import { getJobTableHandler } from "./getJobTableHandler";
@@ -124,20 +125,7 @@ export const enqueueJob = async (
     id: options.preparedJob?.id,
   });
   if (definition.onConflict === "replace") {
-    await transaction.t.none(
-      `
-      UPDATE ${tableSQL} 
-      SET 
-        cancel_requested = TRUE,
-        status = CASE WHEN status = 'pending' THEN 'cancelled' ELSE status END,
-        finished_at = CASE WHEN status = 'pending' THEN clock_timestamp() ELSE finished_at END
-      WHERE 
-        job_name = \${jobName}
-        AND target_table IS NOT DISTINCT FROM \${targetTable}
-        AND target_row_pkey = \${targetRowPkey:json}
-        AND status IN ('pending', 'running')`,
-      { jobName: name, targetTable: table, targetRowPkey },
-    );
+    await cancelActiveJobs(prostgles, transaction, job);
   }
   await jobs.insert({
     ...job,

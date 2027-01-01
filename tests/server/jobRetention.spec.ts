@@ -11,11 +11,13 @@ import {
 import { Prostgles, type DB } from "prostgles-server/dist/Prostgles";
 import { getConnectionDetails } from "prostgles-server/dist/DboBuilder/runSql/getAdminClient";
 import * as cronSchedule from "prostgles-server/dist/Jobs/cronSchedule";
+import * as jobClaims from "prostgles-server/dist/Jobs/claimJob";
 import { enqueueSchedules } from "prostgles-server/dist/Jobs/enqueueSchedules";
 import { validateJobDefinitions } from "prostgles-server/dist/Jobs/getJobDefinition";
 import * as jobParams from "prostgles-server/dist/Jobs/getJobParams";
 import { getJobRetention } from "prostgles-server/dist/Jobs/getJobRetention";
 import { pruneJobs } from "prostgles-server/dist/Jobs/pruneJobs";
+import * as pendingJobs from "prostgles-server/dist/Jobs/startPendingJobs";
 
 export const testJobRetention = async (parentDb: DB) => {
   await test("scheduled job retention", { timeout: 30_000 }, async (context) => {
@@ -49,9 +51,13 @@ export const testJobRetention = async (parentDb: DB) => {
     } satisfies ProstglesInitOptions;
     const prostgles = new Prostgles(options);
     const instances: Awaited<ReturnType<typeof prostgles.init>>[] = [];
-    try {
-      const result = await prostgles.init(() => {}, { type: "init" });
+    const initWorker = async (worker: Prostgles) => {
+      const result = await worker.init(() => {}, { type: "init" });
       instances.push(result);
+      return result;
+    };
+    try {
+      const result = await initWorker(prostgles);
       const db = prostgles.db!;
       const enqueueWithFreshSchedules = async () =>
         enqueueSchedules(prostgles, (await validateJobDefinitions(prostgles)).schedules);
@@ -89,6 +95,127 @@ export const testJobRetention = async (parentDb: DB) => {
         retained.retention = {};
         other.retention = {};
         await prostgles.jobs.validate();
+      });
+
+      await context.test("rejects custom indexes that would be replaced by job indexes", () => {
+        const worker = new Prostgles({
+          ...options,
+          tableConfig: {
+            retention_queue: {
+              indexes: { retention_queue_running: { columns: "target_row_pkey", unique: true } },
+            },
+          },
+        });
+        assert.throws(() => worker.mergedTableConfig, /Index retention_queue_running is reserved/);
+      });
+
+      await context.test("job index conflicts preserve existing unique indexes", async () => {
+        const { tableConfigurator } = prostgles;
+        assert(tableConfigurator);
+        const schemaDb = tableConfigurator.db;
+        const checkUniqueIndex = (tableName: string) =>
+          schemaDb.one(
+            `SELECT 1 FROM pg_index WHERE indexrelid = 'retention_queue_running'::regclass
+              AND indrelid = $1::regclass AND indisunique`,
+            [tableName],
+          );
+        await schemaDb.none(`
+          DROP INDEX retention_queue_running;
+          CREATE UNIQUE INDEX retention_queue_running ON retention_queue (job_name, target_row_pkey)
+            WHERE status = 'running'`);
+        try {
+          await assert.rejects(
+            tableConfigurator.init(),
+            /Index retention_queue_running is reserved/,
+          );
+          await checkUniqueIndex("retention_queue");
+
+          await schemaDb.none(`
+            DROP INDEX retention_queue_running;
+            CREATE UNIQUE INDEX retention_queue_running ON records (job_id)`);
+          prostgles.opts.tableConfig = {
+            ...options.tableConfig,
+            retention_queue: { replaceUniqueIndexes: true },
+          };
+          await assert.rejects(tableConfigurator.init(), { code: "42P07" });
+          await checkUniqueIndex("records");
+        } finally {
+          prostgles.opts.tableConfig = options.tableConfig;
+          await schemaDb.none("DROP INDEX retention_queue_running");
+          await tableConfigurator.init();
+        }
+      });
+
+      await context.test("polling skips future jobs and active leases", async () => {
+        const jobNames = Object.keys(options.jobs.definitions);
+        const poll = () => jobClaims.getJobNamesToClaim(prostgles, jobNames);
+        const delayed = await insertRun("pending", "0 days");
+        const running = await insertRun("running", "0 days", "other");
+        assert.deepEqual(await poll(), new Set());
+        await db.none("UPDATE retention_queue SET run_at = now() WHERE id = ${delayed}", {
+          delayed,
+        });
+        assert.deepEqual(await poll(), new Set(["retained"]));
+        await db.none(
+          `UPDATE retention_queue SET locked_until = now() - interval '1 second',
+             cancel_requested = TRUE WHERE id = \${running}`,
+          { running },
+        );
+        assert.deepEqual(await poll(), new Set(jobNames));
+      });
+
+      await context.test("stopping during child dispatch skips polling", async (t) => {
+        const poll = t.mock.method(jobClaims, "getJobNamesToClaim");
+        await new Promise<void>((resolve) => {
+          const stopDuringDispatch: typeof pendingJobs.startPendingJobs = () => {
+            resolve(prostgles.jobs.stop());
+            return Promise.resolve(0);
+          };
+          t.mock.method(pendingJobs, "startPendingJobs", stopDuringDispatch);
+          prostgles.jobs.start();
+        });
+        assert.equal(poll.mock.callCount(), 0);
+      });
+
+      await context.test("stopping during an empty poll skips retention cleanup", async (t) => {
+        retained.retention = { succeeded: { maxCount: 0 } };
+        await prostgles.jobs.validate();
+        const jobId = await insertRun("succeeded", "1 day");
+        const { getJobNamesToClaim } = jobClaims;
+        await new Promise<void>((resolve) => {
+          const stopDuringPoll: typeof getJobNamesToClaim = (...args) => {
+            const candidates = getJobNamesToClaim(...args);
+            resolve(prostgles.jobs.stop());
+            return candidates;
+          };
+          t.mock.method(jobClaims, "getJobNamesToClaim", stopDuringPoll);
+          prostgles.jobs.start();
+        });
+        assert.deepEqual(await remainingIds(), [jobId]);
+      });
+
+      await context.test("jobs can finish while destroy waits for schema cleanup", async (t) => {
+        const { jobId } = await result.jobs.rerun(await insertRun("succeeded", "1 day"));
+        const worker = new Prostgles(options);
+        const workerResult = await initWorker(worker);
+        const { schemaWatch } = worker;
+        assert(schemaWatch);
+        const { destroy } = schemaWatch;
+        const waitForJob: typeof destroy = async () => {
+          await eventually(async () => (await result.jobs.get(jobId))?.status !== "running");
+          await destroy();
+        };
+        t.mock.method(schemaWatch, "destroy", waitForJob);
+        await new Promise<boolean>((resolve) => {
+          const finishDuringShutdown: typeof retained.run = () => {
+            resolve(workerResult.destroy());
+            return Promise.resolve();
+          };
+          t.mock.method(retained, "run", finishDuringShutdown);
+        });
+        const completed = await result.jobs.get(jobId);
+        assert.equal(completed?.status, "succeeded");
+        assert.equal(completed.attempts, 1);
       });
 
       await context.test(
@@ -263,8 +390,7 @@ export const testJobRetention = async (parentDb: DB) => {
           assert.equal((await remainingIds()).length, 5);
           const lockedId = await insertRun("failed", "2 days");
           const secondWorker = new Prostgles(options);
-          const secondResult = await secondWorker.init(() => {}, { type: "init" });
-          instances.push(secondResult);
+          const secondResult = await initWorker(secondWorker);
           await secondWorker.jobs.stop();
           await db.tx(async (transaction) => {
             await transaction.one(

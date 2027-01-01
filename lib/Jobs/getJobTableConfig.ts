@@ -1,7 +1,7 @@
 import { getKeys } from "prostgles-types";
 import type { Prostgles } from "../Prostgles";
 import type { TableConfig } from "../TableConfig/TableConfigTypes";
-import { jobTableConfig } from "./jobTableConfig";
+import { getJobIndexes, jobTableConfig } from "./jobTableConfig";
 import { NULL_CHARACTER } from "./jobUtils";
 
 export const getJobTableConfig = (
@@ -21,6 +21,12 @@ export const getJobTableConfig = (
     throw new Error("The jobs table cannot be a lookup table");
   }
   if (configuredJobs?.view !== undefined) throw new Error("The jobs table cannot be a view");
+  const jobIndexes = getJobIndexes(tableName);
+  for (const indexName of getKeys(configuredJobs?.indexes ?? {})) {
+    if (Object.hasOwn(jobIndexes, indexName)) {
+      throw new Error(`Index ${indexName} is reserved for the jobs table`);
+    }
+  }
   const additionalColumnChecks = Object.fromEntries(
     getKeys(configuredJobs?.columns ?? {})
       .filter((column) => !Object.hasOwn(jobTableConfig.columns, column))
@@ -39,15 +45,7 @@ export const getJobTableConfig = (
       update: false,
       delete: false,
     },
-    indexes: {
-      ...configuredJobs?.indexes,
-      ...Object.fromEntries(
-        Object.entries(jobTableConfig.indexes).map(([name, index]) => [
-          `${tableName}_${name}`,
-          index,
-        ]),
-      ),
-    },
+    indexes: { ...configuredJobs?.indexes, ...jobIndexes },
   } satisfies TableConfig[string];
   return configuredJobs ?
       { ...tableConfig, [tableName]: jobsTable }

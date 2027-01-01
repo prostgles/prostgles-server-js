@@ -15,6 +15,7 @@ import { getTableColumns } from "./getColumnSQLDefinitionQuery";
 import type { TableConfigurator } from "./TableConfigurator";
 import { getTableCheckBranches, getTableCheckConstraint } from "./getTableCheck";
 import { CREATE_UUID_OR_NULL_SQL } from "../Audit/getAuditJobIdSQL";
+import { getJobIndexes } from "../Jobs/jobTableConfig";
 import { getCreateViewQuery } from "./getCreateViewQuery";
 
 export const initTableConfig = async function (this: TableConfigurator, db: DBorTx = this.db) {
@@ -290,7 +291,9 @@ export const initTableConfig = async function (this: TableConfigurator, db: DBor
     if (audit?.tableName === tableName && (jobs || audit.invocationsTableName)) {
       await db.none(`/* ${EXCLUDE_QUERY_FROM_SCHEMA_WATCH_ID} */ ${CREATE_UUID_OR_NULL_SQL}`);
     }
-    const indexQueries = await getIndexesQueries(db, tableName, tableConf);
+    const reservedIndexes =
+      jobs && tableName === this.prostgles.jobs.tableName ? getJobIndexes(tableName) : undefined;
+    const indexQueries = await getIndexesQueries(db, tableName, tableConf, reservedIndexes);
     queries.push(...indexQueries);
   }
 
